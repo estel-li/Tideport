@@ -1,0 +1,24 @@
+# Rust and macOS build products
+/target/
+/dist/
+*.app/
+*.dSYM/
+.DS_Store
+
+# Local credentials, feeds and download state
+/.env*
+.env
+.env.*
+/private/
+/posters/
+library.json
+library.tmp
+*.torrent
+*.fastresume
+*.rss
+*.atom
+*.xml
+*.log
+*.p12
+*.key
+*.pem

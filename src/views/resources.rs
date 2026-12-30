@@ -1,0 +1,791 @@
+use super::*;
+use crate::schedule::{clock, interval};
+use std::sync::Arc;
+
+fn cover(i: &Item, image: Option<Arc<RenderImage>>, width: f32, height: f32, full: bool) -> Div {
+    if i.id.starts_with("demo-") {
+        return art(i.art, width, height);
+    }
+    let radius = px(if width > 80. { 9. } else { 5. });
+    let base = col()
+        .w(px(width))
+        .h(px(height))
+        .overflow_hidden()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(radius);
+    if let Some(image) = image {
+        // Landscape stills are kept at their original aspect ratio instead of
+        // cutting a narrow slice out of the middle of a wide scene.
+        let size = image.size(0);
+        if size.width.0 as f32 > size.height.0 as f32 * 1.16 && height > width && !full {
+            let name = if i.meta.name.is_empty() {
+                i.title.clone()
+            } else {
+                i.meta.name.clone()
+            };
+            return base
+                .bg(rgb(0x1e2d40))
+                .gap(px(8.))
+                .when(width > 100., |c| {
+                    c.child(label(i.kind.clone(), 11., 0xb3c6df))
+                })
+                .child(
+                    img(image)
+                        .w_full()
+                        .h(px(width * 0.57))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .when(width > 100., |c| {
+                    c.child(
+                        bold(name, 12., WHITE)
+                            .text_center()
+                            .px(px(9.))
+                            .line_clamp(2),
+                    )
+                });
+        }
+        return base.child(
+            img(image)
+                .size_full()
+                .object_fit(if full {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                })
+                .rounded(radius),
+        );
+    }
+    // A typographic placeholder never substitutes artwork from another title.
+    let palette = [
+        (0x477fba, 0x182f58),
+        (0x4e8f9a, 0x113c4e),
+        (0x967daa, 0x453d74),
+        (0x6f8599, 0x233651),
+        (0xcd8751, 0x79394a),
+        (0x70836e, 0x284344),
+        (0xb57582, 0x59364e),
+    ];
+    let (a, b) = palette[i.id.as_bytes().first().copied().unwrap_or(0) as usize % palette.len()];
+    let mut base = base
+        .bg(linear_gradient(
+            155.,
+            linear_color_stop(rgb(a), 0.),
+            linear_color_stop(rgb(b), 1.),
+        ))
+        .relative()
+        .gap(px(6.));
+    if i.kind == "18+" {
+        return base.child(ic("lock", 18., WHITE));
+    }
+    let vinyl = i.kind == "音乐";
+    let diameter = if vinyl { width * 0.79 } else { width * 0.65 };
+    if vinyl {
+        base = base.child(
+            row()
+                .size(px(diameter))
+                .rounded_full()
+                .bg(rgba(0x10172ac5))
+                .border_1()
+                .border_color(rgba(0xffffff55))
+                .justify_center()
+                .child(
+                    row()
+                        .size(px(diameter * 0.77))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(0xffffff22))
+                        .justify_center()
+                        .child(
+                            row()
+                                .size(px(diameter * 0.4))
+                                .rounded_full()
+                                .bg(rgb(a))
+                                .justify_center()
+                                .child(div().size(px(4.)).rounded_full().bg(rgb(WHITE))),
+                        ),
+                ),
+        );
+    } else {
+        base = base
+            .child(
+                div()
+                    .absolute()
+                    .top(px(height * 0.1))
+                    .left(px(width * 0.1))
+                    .size(px(diameter))
+                    .rounded_full()
+                    .bg(rgba(0xffffff12)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(height * 0.13))
+                    .right(px(width * 0.12))
+                    .size(px(diameter * 0.79))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0xffffff26)),
+            )
+            .child(bold(
+                i.title
+                    .chars()
+                    .next()
+                    .unwrap_or('·')
+                    .to_uppercase()
+                    .to_string(),
+                width * 0.35,
+                WHITE,
+            ));
+        if width > 80. {
+            base = base.child(label(i.kind.clone(), 12., 0xdce6f5))
+        }
+    }
+    base
+}
+fn info_link(id: &'static str, name: &'static str, url: String) -> Stateful<Div> {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .gap(px(3.))
+        .py(px(4.))
+        .child(label(name, 12., BLUE))
+        .child(ic("icons/external-link.svg", 11., BLUE))
+        .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
+impl Desk {
+    fn resource_row(&mut self, index: usize, wide: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let i = self.visible[index].clone();
+        let selected = i.id == self.selected;
+        let marked = self.library.stars.contains_key(&i.id);
+        let quality = i.quality();
+        let demo = i.id.starts_with("demo-");
+        let art = self.artwork(&i, cx);
+        let info = if demo {
+            i.release.clone()
+        } else {
+            [i.source.clone(), i.kind.clone(), i.meta.technical()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        let visual = if demo {
+            cover(&i, art, 70., 48., false)
+        } else {
+            row()
+                .w(px(57.))
+                .flex_none()
+                .justify_center()
+                .child(if i.kind == "音乐" {
+                    cover(&i, art, 54., 54., false)
+                } else {
+                    cover(&i, art, 44., 61., false)
+                })
+        };
+        let found = self.linked(&i);
+        row()
+            .id(("entry", index))
+            .h(px(if demo { 76. } else { 82. }))
+            .w_full()
+            .pr(px(18.))
+            .gap(px(12.))
+            .cursor_pointer()
+            .bg(rgb(if selected { SEL } else { WHITE }))
+            .when(!selected, |s| s.hover(|s| s.bg(rgb(0xf6f9fd))))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h(px(47.))
+                    .rounded(px(2.))
+                    .when(selected, |v| v.bg(rgb(BLUE))),
+            )
+            .child(visual)
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .when(self.fresh.contains(&i.id), |s| s.child(dot(BLUE)))
+                            .child(bold(i.title.clone(), 14., TEXT).truncate())
+                            .when(!demo && !quality.is_empty(), |v| {
+                                v.child(pill(
+                                    quality,
+                                    if quality == "4K" { 0xe0edff } else { 0xf0f3f8 },
+                                    if quality == "4K" { BLUE } else { SUB },
+                                ))
+                            })
+                            .when_some(found, |v, t| v.child(pill(t.status(), 0xe0f5ed, GREEN)))
+                            .when(marked, |v| v.child(ic("marked", 13., BLUE))),
+                    )
+                    .child(label(info, 12., MUTED).truncate()),
+            )
+            .when(wide, |v| {
+                v.child(
+                    row()
+                        .justify_end()
+                        .w(px(58.))
+                        .gap(px(4.))
+                        .flex_none()
+                        .when_some(i.meta.score(), |s, (site, score)| {
+                            s.child(bold(
+                                format!("★ {score}"),
+                                12.,
+                                if site == "豆瓣" { GREEN } else { 0xb07613 },
+                            ))
+                        })
+                        .when(i.meta.score().is_none() && i.seeds.is_some(), |s| {
+                            s.child(ic("seed", 14., GREEN)).child(label(
+                                i.seeds.unwrap_or_default().to_string(),
+                                12.,
+                                SUB,
+                            ))
+                        }),
+                )
+            })
+            .child(
+                label(size_text(i.size), 13., SUB)
+                    .w(px(73.))
+                    .text_right()
+                    .flex_none(),
+            )
+            .child(
+                label(time_text(i.time), 12., MUTED)
+                    .w(px(75.))
+                    .text_right()
+                    .flex_none(),
+            )
+            .on_click(cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&i, e, w, cx)))
+    }
+    fn choose(&mut self, item: &Item, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = item.id.clone();
+        self.fresh.remove(&item.id);
+        self.focus.focus(w);
+        cx.notify();
+        if e.click_count() == 2 {
+            self.download(item.clone(), w, cx)
+        }
+    }
+    fn poster_row(&mut self, n: usize, count: usize, width: f32, cx: &mut Context<Self>) -> Div {
+        let height = (width * 1.32).round();
+        let mut cells = row().w_full().h(px(height + 81.)).px(px(12.)).gap(px(7.));
+        for idx in n * count..((n + 1) * count).min(self.visible.len()) {
+            let item = self.visible[idx].clone();
+            let selected = item.id == self.selected;
+            let image = self.artwork(&item, cx);
+            let layout = row()
+                .h(px(height))
+                .w(px(width))
+                .relative()
+                .justify_center()
+                .child(if item.kind == "音乐" {
+                    cover(&item, image, width, width, false)
+                } else {
+                    cover(&item, image, width, height, false)
+                })
+                .when_some(item.meta.score(), |s, (_, score)| {
+                    s.child(
+                        bold(format!("★ {score}"), 11., WHITE)
+                            .absolute()
+                            .top(px(7.))
+                            .right(px(7.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(rgba(0x101c31ce)),
+                    )
+                });
+            let sub = [item.quality(), &size_text(item.size)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            let label_line = row()
+                .gap(px(4.))
+                .w_full()
+                .child(bold(item.title.clone(), 13., TEXT).truncate())
+                .when(self.library.stars.contains_key(&item.id), |v| {
+                    v.child(ic("marked", 13., BLUE))
+                });
+            cells = cells.child(
+                col()
+                    .id(("tile", idx))
+                    .flex_none()
+                    .w(px(width + 14.))
+                    .p(px(6.))
+                    .gap(px(5.))
+                    .border_1()
+                    .border_color(rgb(if selected { 0xa8ceff } else { WHITE }))
+                    .bg(rgb(if selected { SEL } else { WHITE }))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .hover(|v| v.border_color(rgb(0xafceff)))
+                    .child(layout)
+                    .child(label_line)
+                    .child(label(sub, 12., SUB).truncate())
+                    .on_click(
+                        cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&item, e, w, cx)),
+                    ),
+            );
+        }
+        cells
+    }
+    fn linked(&self, item: &Item) -> Option<&Download> {
+        let h = self.library.sent.get(&item.id).or(item.hash.as_ref())?;
+        self.tasks.iter().find(|t| t.matches(h))
+    }
+    fn download(&mut self, i: Item, w: &mut Window, cx: &mut Context<Self>) {
+        if i.id.starts_with("demo-") {
+            self.open(Form::Feed(None), w, cx)
+        } else if let Some(t) = self.linked(&i) {
+            let key = t.hash.clone();
+            self.navigate(Page::Tasks, w, cx);
+            self.active_task = key;
+            if let Some(ix) = self.tasks.iter().position(|t| t.hash == self.active_task) {
+                self.scroll.scroll_to_item(ix, ScrollStrategy::Center)
+            }
+        } else if i.url.is_none() {
+            self.flash("此条目没有可用的种子链接，请刷新或更换订阅源", true);
+            cx.notify()
+        } else if self.qb.is_none() {
+            self.open(Form::Qb, w, cx)
+        } else {
+            self.open(Form::Send(Box::new(i)), w, cx)
+        }
+    }
+
+    fn inspector(&mut self, i: &Item, cx: &mut Context<Self>) -> Div {
+        let demo = i.id.starts_with("demo-");
+        let starred = self.library.stars.contains_key(&i.id);
+        let item = i.clone();
+        let text = if i.meta.original.is_empty() {
+            i.title.clone()
+        } else {
+            i.meta.original.clone()
+        };
+        let mut panel = col()
+            .w(px(314.))
+            .flex_none()
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .px(px(20.))
+            .child(
+                row()
+                    .h(px(52.))
+                    .flex_none()
+                    .child(bold("资源详情", 14., TEXT))
+                    .child(gap())
+                    .child(small("copy", "icons/copy.svg", SUB).on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            app.flash("已复制完整标题", false);
+                            cx.notify()
+                        },
+                    )))
+                    .child(
+                        small(
+                            "star",
+                            if starred { "marked" } else { "bookmark" },
+                            if starred { BLUE } else { SUB },
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| app.toggle(item.clone(), cx))),
+                    ),
+            );
+        let mut info = col()
+            .id(SharedString::from(format!("inspect-{}", i.id)))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(13.))
+            .pb(px(12.));
+        let m = &i.meta;
+        let mut titles = col().min_w_0().gap(px(6.)).child(
+            bold(i.title.clone(), 18., TEXT)
+                .line_height(px(24.))
+                .line_clamp(3),
+        );
+        if demo {
+            info = info.child(art(i.art, 273., 173.));
+            titles = titles.child(label(
+                i.release.split(" · ").next().unwrap_or_default().to_owned(),
+                13.,
+                SUB,
+            ));
+            info = info.child(titles.flex_none());
+        } else {
+            let media = self.artwork(i, cx);
+            let original = m.name.clone();
+            let subtitle = [m.year.as_str(), m.country.as_str(), m.season.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            titles = titles
+                .flex_1()
+                .when(!original.is_empty() && original != i.title, |v| {
+                    v.child(label(original, 12., SUB).line_height(px(17.)).line_clamp(2))
+                })
+                .when(!subtitle.is_empty(), |v| {
+                    v.child(label(subtitle, 12., MUTED).line_clamp(2))
+                })
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .when(!m.douban.is_empty(), |s| {
+                            s.child(pill(format!("豆瓣 {}", m.douban), 0xe3f6ec, 0x15865d))
+                        })
+                        .when(!m.imdb.is_empty(), |s| {
+                            s.child(pill(format!("IMDb {}", m.imdb), 0xfff2ce, 0x936514))
+                        }),
+                );
+            let h = if i.kind == "音乐" { 106. } else { 145. };
+            info = info.child(
+                row()
+                    .gap(px(12.))
+                    .flex_none()
+                    .child(if let Some(texture) = media {
+                        let full = texture.clone();
+                        div()
+                            .id("expand-cover")
+                            .cursor_pointer()
+                            .child(cover(i, Some(texture), 106., h, true))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.enlarged = Some(full.clone());
+                                cx.notify()
+                            }))
+                            .into_any_element()
+                    } else {
+                        cover(i, None, 106., h, true).into_any_element()
+                    })
+                    .child(titles),
+            );
+        }
+        let mut tags =
+            row()
+                .gap(px(5.))
+                .flex_wrap()
+                .flex_none()
+                .child(pill(i.kind.clone(), SEL, BLUE));
+        if !i.quality().is_empty() {
+            tags = tags.child(pill(i.quality(), HOVER, SUB))
+        }
+        for tag in &m.tags {
+            tags = tags.child(pill(tag.clone(), HOVER, SUB))
+        }
+        if demo {
+            for tag in ["BluRay", "HDR10", "WEB-DL", "FLAC"] {
+                if i.release.contains(tag) {
+                    tags = tags.child(pill(tag, HOVER, SUB))
+                }
+            }
+        }
+        info = info.child(tags);
+        if !m.detail.is_empty() || !m.douban_id.is_empty() || !m.imdb_id.is_empty() {
+            info = info.child(
+                row()
+                    .flex_none()
+                    .gap(px(15.))
+                    .when(!m.detail.is_empty(), |v| {
+                        v.child(info_link("source", "站点详情", m.detail.clone()))
+                    })
+                    .when(!m.douban_id.is_empty(), |v| {
+                        v.child(info_link(
+                            "douban",
+                            "豆瓣",
+                            format!("https://movie.douban.com/subject/{}/", m.douban_id),
+                        ))
+                    })
+                    .when(!m.imdb_id.is_empty(), |v| {
+                        v.child(info_link(
+                            "imdb",
+                            "IMDb",
+                            format!("https://www.imdb.com/title/{}/", m.imdb_id),
+                        ))
+                    }),
+            );
+        }
+        info = info.child(line());
+        let music = i.kind == "音乐";
+        for (k, v) in [
+            ("类型", &m.genre),
+            (if music { "艺人" } else { "导演" }, &m.director),
+            (if music { "厂牌" } else { "主演" }, &m.cast),
+            (if music { "规格" } else { "语言" }, &m.language),
+            (
+                if music {
+                    "曲目"
+                } else if m.duration.chars().all(|c| c.is_ascii_digit()) {
+                    "集数"
+                } else {
+                    "片长"
+                },
+                &m.duration,
+            ),
+        ] {
+            if !v.is_empty() {
+                info = info.child(
+                    row()
+                        .gap(px(10.))
+                        .items_start()
+                        .flex_none()
+                        .child(label(k, 13., MUTED).w(px(36.)).flex_none())
+                        .child(label(v.clone(), 13., TEXT).line_height(px(19.)).flex_1()),
+                );
+            }
+        }
+        if !m.summary.is_empty() {
+            info = info.child(
+                col()
+                    .flex_none()
+                    .gap(px(7.))
+                    .child(bold(if music { "曲目列表" } else { "简介" }, 14., TEXT))
+                    .child(label(m.summary.clone(), 13., SUB).line_height(px(21.))),
+            );
+        }
+        if !demo {
+            info = info.child(
+                col()
+                    .flex_none()
+                    .gap(px(7.))
+                    .child(line())
+                    .child(bold("发布信息", 14., TEXT))
+                    .child(label(m.original.clone(), 12., SUB).line_height(px(19.))),
+            );
+        }
+        info = info
+            .child(key_value("订阅源", i.source.clone()).flex_none())
+            .child(key_value("资源大小", size_text(i.size)).flex_none())
+            .when_some(i.seeds, |s, n| {
+                s.child(key_value("做种人数", n.to_string()).flex_none())
+            })
+            .child(key_value("发布时间", time_text(i.time)).flex_none())
+            .when_some(self.linked(i), |s, t| {
+                s.child(key_value("下载状态", t.status()).flex_none())
+            });
+        let (icon, title, hint) = if demo {
+            (
+                "rss",
+                "添加馒头订阅",
+                "示例资源仅供预览，添加订阅后自动隐藏。",
+            )
+        } else if self.linked(i).is_some() {
+            ("download", "查看下载任务", "已在 NAS 找到对应任务。")
+        } else if i.url.is_none() {
+            ("refresh", "刷新订阅", "当前条目没有可用的种子链接。")
+        } else if self.qb.is_none() {
+            ("server", "连接下载器", "先连接局域网中的 qBittorrent。")
+        } else {
+            ("send", "发送到 NAS", "")
+        };
+        let item = i.clone();
+        let size = size_text(i.size);
+        panel = panel.child(info).child(
+            col()
+                .gap(px(12.))
+                .pt(px(12.))
+                .pb(px(18.))
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(if hint.is_empty() {
+                    row()
+                        .gap(px(6.))
+                        .child(dot(GREEN))
+                        .child(label("qBittorrent", 12., SUB))
+                        .child(gap())
+                        .child(bold(size, 13., TEXT))
+                } else {
+                    label(hint, 12., MUTED).line_height(px(18.))
+                })
+                .child(
+                    action("send", icon, title, true)
+                        .h(px(39.))
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            if icon == "refresh" {
+                                app.refresh(cx)
+                            } else {
+                                app.download(item.clone(), w, cx)
+                            }
+                        })),
+                ),
+        );
+        panel
+    }
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let separated = self.filter == 0
+            && match self.page {
+                Page::Stars => self.library.stars.values().any(|i| i.kind == "18+"),
+                _ => self.items.iter().any(|i| {
+                    i.kind == "18+" && !matches!(&self.page,Page::Site(site) if *site!=i.source)
+                }),
+            };
+        let mut footer = row()
+            .px(px(17.))
+            .h(px(38.))
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .gap(px(7.))
+            .child(label(format!("{} 条资源", self.visible.len()), 12., SUB).flex_none())
+            .when(separated, |s| {
+                s.child(label("·  18+ 单列", 11., MUTED).truncate())
+            })
+            .child(gap());
+        if self.demo() {
+            return footer.child(label("离线预览", 12., MUTED));
+        }
+        let chosen = self
+            .settings
+            .feeds
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !matches!(&self.page,Page::Site(label) if *label!=f.label))
+            .min_by_key(|(_, f)| {
+                self.schedule
+                    .state(&f.label)
+                    .and_then(|s| s.next)
+                    .unwrap_or(i64::MAX)
+            });
+        if let Some((n, f)) = chosen {
+            let state = self.schedule.state(&f.label);
+            let status = if self.schedule.active() {
+                "正在同步…".into()
+            } else if let Some(s) = state {
+                let last = s.last.map(clock).unwrap_or_default();
+                let next = s.next.map(clock).unwrap_or_default();
+                if s.error.is_some() {
+                    format!("同步失败   {next}")
+                } else if s.next.is_none() {
+                    format!("上次同步  {last}")
+                } else {
+                    format!("上次 {last}   ·   下次 {next}")
+                }
+            } else {
+                String::new()
+            };
+            let title = if f.minutes == 0 {
+                "手动刷新".into()
+            } else {
+                format!("每 {}", interval(f.minutes))
+            };
+            footer = footer.child(label(status, 12., MUTED).truncate()).child(
+                row()
+                    .id("timing")
+                    .flex_none()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .hover(|v| v.bg(rgb(SEL)))
+                    .child(ic("clock", 14., BLUE))
+                    .child(label(title, 12., BLUE))
+                    .child(ic("icons/chevron-right.svg", 12., BLUE))
+                    .on_click(
+                        cx.listener(move |app, _, w, cx| app.open(Form::Feed(Some(n)), w, cx)),
+                    ),
+            );
+        }
+        footer
+    }
+    pub(super) fn resources(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
+        let wide = width >= 1120.;
+        let mut content = col().flex_1().min_w_0().h_full().child(self.filters(cx));
+        let footer = self.footer(cx);
+        if self.visible.is_empty() {
+            let (a, b) =
+                if !self.search.read(cx).value().is_empty() || self.filter != 0 || self.only_4k {
+                    ("没有匹配的资源", "换个关键词或调整筛选条件。")
+                } else if self.page == Page::Stars {
+                    (
+                        "还没有收藏",
+                        "点击资源详情右上角的书签，稍后可以回到这里查看。",
+                    )
+                } else if self.schedule.active() {
+                    ("正在同步订阅…", "请稍候。")
+                } else {
+                    ("暂无资源", "请检查订阅源或重新刷新。")
+                };
+            return content.child(empty("collection", a, b)).child(footer);
+        }
+        let area = width - 204. - 314.;
+        let count = self.visible.len();
+        let cols = ((area - 12.) / 147.).floor().clamp(2., 12.) as usize;
+        self.grid_cols = cols;
+        if self.library.grid {
+            let w = ((area - 24. + 7.) / cols as f32 - 21.).floor().min(240.);
+            content = content.child(
+                uniform_list(
+                    "posters",
+                    count.div_ceil(cols),
+                    cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|r| app.poster_row(r, cols, w, cx)).collect()
+                    }),
+                )
+                .track_scroll(self.scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+        } else {
+            let has_seed = self.visible.iter().any(|i| i.seeds.is_some());
+            let heading = row()
+                .bg(rgb(0xf8fafc))
+                .h(px(32.))
+                .flex_none()
+                .px(px(18.))
+                .gap(px(12.))
+                .border_y_1()
+                .border_color(rgb(0xedf0f4))
+                .child(label("资源名称", 12., MUTED).flex_1())
+                .when(wide, |v| {
+                    v.child(
+                        label(
+                            if has_seed {
+                                "评分 / 做种"
+                            } else {
+                                "评分"
+                            },
+                            12.,
+                            MUTED,
+                        )
+                        .text_right()
+                        .w(px(70.)),
+                    )
+                })
+                .child(label("大小", 12., MUTED).text_right().w(px(73.)))
+                .child(label("发布", 12., MUTED).text_right().w(px(75.)));
+            let list = uniform_list(
+                "resources",
+                count,
+                cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                    range.map(|idx| app.resource_row(idx, wide, cx)).collect()
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+            .min_h_0()
+            .w_full();
+            content = content.child(heading).child(list)
+        }
+        let selected = self
+            .visible
+            .iter()
+            .find(|i| i.id == self.selected)
+            .unwrap_or(&self.visible[0])
+            .clone();
+        row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(content.child(footer))
+            .child(self.inspector(&selected, cx))
+    }
+}

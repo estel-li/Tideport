@@ -1,0 +1,53 @@
+# 参与开发
+
+欢迎提交问题和改进建议。汐港使用 Rust 2024、GPUI 和 GPUI Component，目前针对 macOS 开发。
+
+## 本地开发
+
+安装 Rust stable、完整的 Xcode 和 Metal Toolchain。以下命令假定 Xcode 位于默认目录。
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cargo run --locked
+```
+
+应用会读取本机的汐港配置。调试订阅或下载器时，请优先使用测试数据，避免向真实下载器发送测试任务。
+
+## 构建排错
+
+如果出现 `cannot execute tool 'metal'`，请确认已经打开过完整的 Xcode，并在设置好 `DEVELOPER_DIR` 的终端中运行以下命令。
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+xcrun metal -v
+./scripts/package.sh
+```
+
+打包脚本默认输出 `dist/Tideport.app`。运行 `./scripts/package.sh debug` 会生成 `target/TideportDev.app`。
+
+## 提交前检查
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+默认集成测试在本机回环地址模拟 RSS 和 qBittorrent，不依赖个人订阅或 NAS。需要真实订阅的在线测试默认跳过。新增解析规则时，请用虚构标题、保留域名和无效凭据编写回归测试。
+
+## 代码导航
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/main.rs`、`src/views.rs`、`src/views/` | 窗口、快捷键、资源视图和表单 |
+| `src/app.rs`、`src/schedule.rs` | 界面状态、后台请求、刷新和重试 |
+| `src/feed.rs`、`src/metadata.rs` | 订阅解析、分类、元数据提取 |
+| `src/covers.rs` | 图片来源校验、加载、解码和缓存 |
+| `src/qb.rs`、`src/torrent.rs` | [qBittorrent WebUI API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) 与种子标识 |
+| `src/store.rs` | macOS 钥匙串与本地配置 |
+| `src/integration.rs` | 本机模拟服务与集成测试 |
+
+## 反馈问题
+
+请说明 macOS、汐港和 qBittorrent 版本，以及复现步骤、预期表现与实际结果。涉及订阅格式时，提供最小化的虚构 XML 片段即可。公开之前请检查截图、日志和附件，去除个人订阅地址、Cookie、passkey、用户编号、内网地址和真实种子文件。

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>app.tideport.desktopAPP_SUFFIX</string>
+<key>CFBundleName</key><string>汐港</string>
+<key>CFBundleDisplayName</key><string>汐港 Tideport</string>
+<key>CFBundleExecutable</key><string>tideport</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>汐港需要连接你指定的 NAS，发送种子并显示下载进度。</string>
+<key>CFBundleIconFile</key><string>Tideport.icns</string>
+</dict></plist>

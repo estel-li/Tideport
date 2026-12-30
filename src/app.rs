@@ -1,0 +1,843 @@
+use crate::{
+    feed::{self, Item, KINDS},
+    qb::{Qb, Task as Download},
+    store::{Endpoint, Feed, Library, Settings},
+};
+use anyhow::{Result, anyhow, ensure};
+use gpui::*;
+use gpui_component::input::{InputEvent, InputState};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, PartialEq)]
+pub enum Page {
+    All,
+    Stars,
+    Site(String),
+    Tasks,
+}
+#[derive(Clone)]
+pub enum Form {
+    Feed(Option<usize>),
+    Qb,
+    Send(Box<Item>),
+    Local(PathBuf),
+    Forget(Option<usize>),
+}
+
+pub struct Desk {
+    pub focus: FocusHandle,
+    pub covers: crate::covers::Covers,
+    pub enlarged: Option<std::sync::Arc<RenderImage>>,
+    pub search: Entity<InputState>,
+    pub page: Page,
+    pub settings: Settings,
+    pub library: Library,
+    pub items: Vec<Item>,
+    pub visible: Vec<Item>,
+    pub selected: String,
+    pub filter: usize,
+    pub order: usize,
+    pub scroll: UniformListScrollHandle,
+    pub modal: Option<Form>,
+    pub fields: Vec<Entity<InputState>>,
+    pub busy: bool,
+    pub restore_focus: bool,
+    pub notice: Option<(String, bool)>,
+    pub error: Option<String>,
+    pub qb: Option<Qb>,
+    pub tasks: Vec<Download>,
+    pub polling: bool,
+    pub schedule: crate::schedule::Schedule,
+    pub draft_minutes: u16,
+    pub draft_no_art: bool,
+    pub grid_cols: usize,
+    pub fresh: HashSet<String>,
+    pub only_4k: bool,
+    pub task_filter: usize,
+    pub active_task: String,
+    pub status: Option<String>,
+    locked: bool,
+    sent_notice: Instant,
+    generation: u64,
+}
+
+pub(crate) fn background<T: Send + 'static>(
+    cx: &mut Context<Desk>,
+    job: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut Desk, T, &mut Context<Desk>) + 'static,
+) {
+    let worker = cx.background_executor().spawn(async move { job() });
+    cx.spawn(async move |this, cx| {
+        let result = worker.await;
+        let _ = this.update(cx, |app, cx| {
+            done(app, result, cx);
+            cx.notify()
+        });
+    })
+    .detach();
+}
+
+impl Desk {
+    pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索资源、站点或格式"));
+        cx.subscribe(&search, |app: &mut Self, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                app.reset_view(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let settings = Settings::load();
+        let library = Library::load();
+        let error = settings
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .or_else(|| {
+                library
+                    .as_ref()
+                    .err()
+                    .map(|_| "无法读取收藏文件，已暂停写入，请检查文件后重启".into())
+            });
+        let mut app = Self {
+            focus: cx.focus_handle(),
+            covers: Default::default(),
+            enlarged: None,
+            search,
+            page: Page::All,
+            settings: settings.unwrap_or_default(),
+            library: library.unwrap_or_default(),
+            items: vec![],
+            visible: vec![],
+            selected: String::new(),
+            filter: 0,
+            order: 0,
+            scroll: UniformListScrollHandle::new(),
+            modal: None,
+            fields: vec![],
+            busy: false,
+            restore_focus: false,
+            locked: error.is_some(),
+            notice: error.map(|e| (e, true)),
+            error: None,
+            qb: None,
+            tasks: vec![],
+            polling: false,
+            schedule: Default::default(),
+            draft_minutes: 15,
+            draft_no_art: false,
+            grid_cols: 1,
+            fresh: HashSet::new(),
+            only_4k: false,
+            task_filter: 0,
+            active_task: String::new(),
+            status: None,
+            sent_notice: Instant::now(),
+            generation: 0,
+        };
+        if app.demo() {
+            app.items = feed::samples();
+            app.rebuild(cx)
+        } else {
+            app.sync(false, cx)
+        }
+        app.poll(true, cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_secs(6)).await;
+                if this
+                    .update(cx, |app, cx| {
+                        if app.sent_notice.elapsed().as_secs() > 7
+                            && matches!(app.notice, Some((_, false)))
+                        {
+                            app.notice = None;
+                            cx.notify()
+                        }
+                        if !app.demo() {
+                            app.sync(true, cx)
+                        }
+                        if app.qb.is_some() {
+                            app.poll(false, cx)
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        app
+    }
+    pub fn demo(&self) -> bool {
+        self.settings.feeds.is_empty()
+    }
+    pub fn flash(&mut self, msg: impl Into<String>, bad: bool) {
+        self.sent_notice = Instant::now();
+        self.notice = Some((msg.into(), bad))
+    }
+    pub fn rebuild(&mut self, cx: &App) {
+        let query = self.search.read(cx).value().to_lowercase();
+        let matches = |i: &&Item| {
+            if let Page::Site(label) = &self.page
+                && &i.source != label
+            {
+                return false;
+            }
+            if self.page == Page::Stars && !self.library.stars.contains_key(&i.id) {
+                return false;
+            }
+            if self.filter == 0 && i.kind == "18+" {
+                return false;
+            }
+            if self.only_4k && i.quality() != "4K" {
+                return false;
+            }
+            if self.filter > 0 && i.kind != KINDS[self.filter] {
+                return false;
+            }
+            if query.trim().is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {} {} {}",
+                i.title,
+                i.release,
+                i.source,
+                i.kind,
+                i.quality(),
+                i.meta.text()
+            )
+            .to_lowercase();
+            query.split_whitespace().all(|term| haystack.contains(term))
+        };
+        self.visible = self.items.iter().filter(matches).cloned().collect();
+        if self.page == Page::Stars {
+            let live: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+            self.visible.extend(
+                self.library
+                    .stars
+                    .values()
+                    .filter(|i| !i.id.starts_with("demo-") && !live.contains(i.id.as_str()))
+                    .filter(matches)
+                    .cloned(),
+            );
+        }
+        self.visible.sort_by_key(|i| {
+            std::cmp::Reverse((
+                match self.order {
+                    1 => i.size,
+                    2 => i
+                        .meta
+                        .score()
+                        .and_then(|(_, v)| v.parse::<f64>().ok())
+                        .map(|n| (n * 100.) as u64)
+                        .unwrap_or(0),
+                    3 => i.seeds.unwrap_or_default(),
+                    _ => i.time.max(0) as u64,
+                },
+                i.time,
+            ))
+        });
+        if !self.visible.iter().any(|i| i.id == self.selected) {
+            self.selected = self
+                .visible
+                .first()
+                .map(|i| i.id.clone())
+                .unwrap_or_default()
+        }
+    }
+    pub fn reset_view(&mut self, cx: &App) {
+        self.covers.reset_queue();
+        self.scroll = UniformListScrollHandle::new();
+        self.selected.clear();
+        self.active_task.clear();
+        self.rebuild(cx);
+    }
+    pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.filter = 0;
+        self.only_4k = false;
+        self.task_filter = 0;
+        let hint = if self.page == Page::Tasks {
+            "搜索任务、分类或目录"
+        } else {
+            "搜索资源、站点或格式"
+        };
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder(hint, w, cx);
+            input.set_value("", w, cx)
+        });
+        self.focus.focus(w);
+        self.reset_view(cx);
+        cx.notify();
+    }
+    pub fn toggle(&mut self, item: Item, cx: &mut Context<Self>) {
+        if self.locked {
+            self.flash("无法写入，请先恢复配置读取权限", true);
+            cx.notify();
+            return;
+        }
+        let mut lib = self.library.clone();
+        if lib.stars.remove(&item.id).is_none() {
+            lib.stars.insert(item.id.clone(), item);
+        }
+        if lib.save().is_ok() {
+            self.library = lib;
+            self.rebuild(cx);
+        } else {
+            self.flash("无法保存收藏", true)
+        }
+        cx.notify();
+    }
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.enlarged.is_some() || self.modal.is_some() || self.busy {
+            return;
+        }
+        if self.page == Page::Tasks {
+            self.poll(true, cx)
+        } else if self.demo() {
+            self.flash("当前为示例资源，添加订阅后即可同步", false)
+        } else {
+            self.sync(false, cx)
+        }
+        cx.notify()
+    }
+    fn sync(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        let now = chrono::Utc::now().timestamp();
+        for feed in &self.settings.feeds {
+            if !automatic
+                && let Page::Site(site) = &self.page
+                && &feed.label != site
+            {
+                continue;
+            }
+            let Some(token) = self.schedule.begin(&feed.label, now, !automatic) else {
+                continue;
+            };
+            let f = feed.clone();
+            let source = f.label.clone();
+            cx.notify();
+            background(
+                cx,
+                move || feed::load(&f),
+                move |app, response, cx| {
+                    let Some(current) = app.settings.feeds.iter().find(|f| f.label == source)
+                    else {
+                        return;
+                    };
+                    let previous = app
+                        .schedule
+                        .state(&source)
+                        .is_some_and(|s| s.last.is_some());
+                    if !app.schedule.complete(
+                        &source,
+                        token,
+                        current.minutes,
+                        chrono::Utc::now().timestamp(),
+                        response.as_ref().err().map(ToString::to_string),
+                    ) {
+                        return;
+                    }
+                    match response {
+                        Ok(mut items) => {
+                            let old: HashSet<_> = app
+                                .items
+                                .iter()
+                                .filter(|i| i.source == source)
+                                .map(|i| i.id.clone())
+                                .collect();
+                            app.fresh.retain(|id| !old.contains(id));
+                            if previous {
+                                app.fresh.extend(
+                                    items
+                                        .iter()
+                                        .filter(|i| !old.contains(&i.id))
+                                        .map(|i| i.id.clone()),
+                                );
+                            }
+                            app.items.retain(|i| i.source != source);
+                            app.items.append(&mut items);
+                            if app.notice.as_ref().is_some_and(|(text, bad)| {
+                                *bad && text.starts_with(&format!("{source} · "))
+                            }) {
+                                app.notice = None;
+                            }
+                            app.rebuild(cx);
+                        }
+                        Err(e) => app.flash(format!("{source} · {e}"), true),
+                    }
+                },
+            )
+        }
+    }
+    pub fn artwork(
+        &mut self,
+        i: &Item,
+        cx: &mut Context<Self>,
+    ) -> Option<std::sync::Arc<RenderImage>> {
+        if i.kind == "18+"
+            || self
+                .settings
+                .feeds
+                .iter()
+                .any(|f| f.label == i.source && f.no_art)
+        {
+            return None;
+        }
+        self.covers.get(&i.meta, cx)
+    }
+    pub fn switch_layout(&mut self, cx: &mut Context<Self>) {
+        self.library.grid = !self.library.grid;
+        self.scroll = UniformListScrollHandle::new();
+        if let Some(idx) = self.visible.iter().position(|i| i.id == self.selected) {
+            let row = if self.library.grid {
+                idx / self.grid_cols.max(1)
+            } else {
+                idx
+            };
+            self.scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Center);
+        }
+        self.covers.reset_queue();
+        if !self.locked && self.library.save().is_err() {
+            self.flash("未能保存视图偏好", true)
+        }
+        cx.notify()
+    }
+    fn poll(&mut self, login: bool, cx: &mut Context<Self>) {
+        if self.polling || self.busy {
+            return;
+        }
+        let Some(config) = self.settings.qb.clone() else {
+            return;
+        };
+        let qb = self.qb.clone();
+        if qb.is_none() && !login {
+            return;
+        }
+        self.polling = true;
+        let generation = self.generation;
+        background(
+            cx,
+            move || match qb {
+                Some(q) => q.tasks().map(|t| (q, t)),
+                None => Qb::connect(&config),
+            },
+            move |app, res, _| {
+                if generation != app.generation {
+                    return;
+                }
+                app.polling = false;
+                match res {
+                    Ok((q, t)) => {
+                        app.qb = Some(q);
+                        app.tasks = t;
+                        app.status = None
+                    }
+                    Err(err) => {
+                        app.qb = None;
+                        app.status = Some(err.to_string());
+                        app.tasks.clear();
+                    }
+                }
+            },
+        );
+    }
+    pub fn change(&mut self, t: Download, cx: &mut Context<Self>) {
+        let Some(q) = self.qb.clone() else { return };
+        if self.busy {
+            return;
+        }
+        self.start();
+        background(
+            cx,
+            move || q.change(&t),
+            |app, res, _| {
+                app.busy = false;
+                match res {
+                    Ok(t) => app.tasks = t,
+                    Err(e) => app.flash(e.to_string(), true),
+                }
+            },
+        );
+        cx.notify()
+    }
+    fn start(&mut self) {
+        self.generation += 1;
+        self.polling = false;
+        self.busy = true;
+        self.error = None;
+    }
+    pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.qb.is_none() {
+            self.open(Form::Qb, w, cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择种子".into()),
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await
+                && let Some(path) = paths.first()
+            {
+                let _ = this.update_in(cx, |app, w, cx| app.open(Form::Local(path.clone()), w, cx));
+            }
+        })
+        .detach();
+    }
+    pub fn open(&mut self, form: Form, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.enlarged.is_some() {
+            return;
+        }
+        if self.locked {
+            self.flash("读取本机配置失败，恢复权限后请重启", true);
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        let mut inputs = vec![];
+        let mut field = |placeholder: &'static str, initial: &str, mask: bool| {
+            inputs.push(cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(placeholder)
+                    .default_value(initial.to_owned())
+                    .masked(mask)
+            }));
+        };
+        match &form {
+            Form::Feed(n) => {
+                let old = n.and_then(|i| self.settings.feeds.get(i));
+                self.draft_minutes = old.map_or(15, |f| f.minutes);
+                self.draft_no_art = old.is_some_and(|f| f.no_art);
+                field(
+                    "如 馒头",
+                    old.map(|v| v.label.as_str()).unwrap_or(if self.demo() {
+                        "馒头"
+                    } else {
+                        ""
+                    }),
+                    false,
+                );
+                field(
+                    "粘贴完整的 HTTPS 订阅地址",
+                    old.map(|v| v.url.as_str()).unwrap_or(""),
+                    true,
+                );
+            }
+            Form::Qb => {
+                let old = self.settings.qb.clone().unwrap_or_default();
+                field("http://192.168.1.100:8080", &old.base, false);
+                field("WebUI 用户名", &old.user, false);
+                field("WebUI 密码", "", true);
+            }
+            Form::Send(_) | Form::Local(_) => {
+                field(
+                    "留空使用默认目录",
+                    self.qb.as_ref().map(|q| q.path.as_str()).unwrap_or(""),
+                    false,
+                );
+                field("可选，例如 Movies", "", false);
+                field("多个标签用英文逗号分隔", "", false);
+            }
+            Form::Forget(_) => {}
+        }
+        if !inputs.is_empty() {
+            let index = if matches!(form, Form::Feed(_)) && !inputs[0].read(cx).value().is_empty() {
+                1
+            } else {
+                0
+            };
+            inputs[index].update(cx, |i, cx| i.focus(w, cx));
+        } else {
+            self.focus.focus(w)
+        }
+        self.fields = inputs;
+        self.modal = Some(form);
+        cx.notify()
+    }
+    pub fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.enlarged.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        if self.modal.is_some() {
+            self.hide()
+        } else {
+            self.search.update(cx, |v, cx| v.set_value("", w, cx));
+            self.notice = None
+        }
+        self.focus.focus(w);
+        cx.notify()
+    }
+    pub fn hide(&mut self) {
+        self.fields.clear();
+        self.modal = None;
+        self.error = None;
+        self.restore_focus = true;
+    }
+    fn save_settings(&mut self, candidate: Settings) -> bool {
+        if let Err(e) = candidate.save() {
+            self.error = Some(e.to_string());
+            return false;
+        }
+        self.settings = candidate;
+        true
+    }
+    pub fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(form) = self.modal.clone() else {
+            return;
+        };
+        let values: Vec<_> = self
+            .fields
+            .iter()
+            .map(|i| i.read(cx).value().to_string())
+            .collect();
+        let val = |i: usize| values[i].trim().to_owned();
+        let mut settings = self.settings.clone();
+        self.error = None;
+        self.notice = None;
+        cx.notify();
+        match form {
+            Form::Forget(n) => {
+                if let Some(idx) = n {
+                    let old = settings.feeds.remove(idx);
+                    if !self.save_settings(settings) {
+                        return;
+                    }
+                    self.items.retain(|i| i.source != old.label);
+                    self.schedule.forget(&old.label);
+                    if self.demo() {
+                        self.items = feed::samples()
+                    }
+                    self.navigate(Page::All, w, cx);
+                } else {
+                    settings.qb = None;
+                    if !self.save_settings(settings) {
+                        return;
+                    }
+                    self.generation += 1;
+                    self.polling = false;
+                    self.qb = None;
+                    self.tasks.clear();
+                    self.status = None;
+                }
+                self.hide();
+            }
+            Form::Feed(idx) => {
+                let f = Feed {
+                    label: val(0),
+                    url: val(1),
+                    minutes: self.draft_minutes,
+                    no_art: self.draft_no_art,
+                };
+                if f.label.is_empty()
+                    || f.label.chars().count() > 24
+                    || f.label.contains("://")
+                    || f.url.is_empty()
+                {
+                    self.error = Some("请填写简短的订阅名称和完整订阅地址".into());
+                    return;
+                }
+                if settings
+                    .feeds
+                    .iter()
+                    .enumerate()
+                    .any(|(i, x)| Some(i) != idx && (x.label == f.label || x.url == f.url))
+                {
+                    self.error = Some("订阅地址或名称已存在".into());
+                    return;
+                }
+                let site = f.label.clone();
+                let old = if let Some(i) = idx {
+                    Some(std::mem::replace(&mut settings.feeds[i], f.clone()))
+                } else {
+                    settings.feeds.push(f.clone());
+                    None
+                };
+                if let Some(prev) = old.as_ref()
+                    && prev.label == f.label
+                    && prev.url == f.url
+                {
+                    let changed = prev.minutes != f.minutes;
+                    if !self.save_settings(settings) {
+                        return;
+                    }
+                    if changed {
+                        self.schedule
+                            .reschedule(&site, f.minutes, chrono::Utc::now().timestamp());
+                    }
+                    self.covers.reset_queue();
+                    self.hide();
+                    self.flash("已更新订阅设置", false);
+                    return;
+                }
+                let minutes = f.minutes;
+                let demo = self.demo();
+                self.busy = true;
+                self.search.update(cx, |v, cx| {
+                    v.set_value("", w, cx);
+                    v.set_placeholder("搜索资源、站点或格式", w, cx)
+                });
+                background(
+                    cx,
+                    move || feed::load(&f),
+                    move |app, res, cx| {
+                        app.busy = false;
+                        match res {
+                            Ok(mut items) => {
+                                if !app.save_settings(settings) {
+                                    return;
+                                }
+                                if demo {
+                                    app.items.clear()
+                                }
+                                if let Some(old) = old {
+                                    app.items.retain(|i| i.source != old.label);
+                                    app.schedule.forget(&old.label);
+                                }
+                                app.flash(format!("已同步 {} 条资源", items.len()), false);
+                                let now = chrono::Utc::now().timestamp();
+                                if let Some(t) = app.schedule.begin(&site, now, true) {
+                                    app.schedule.complete(&site, t, minutes, now, None);
+                                }
+                                app.items.append(&mut items);
+                                app.page = Page::Site(site);
+                                app.filter = 0;
+                                app.only_4k = false;
+                                app.hide();
+                                app.reset_view(cx);
+                            }
+                            Err(e) => app.error = Some(e.to_string()),
+                        }
+                    },
+                )
+            }
+            Form::Qb => {
+                let mut target = Endpoint {
+                    base: val(0),
+                    user: val(1),
+                    pass: values[2].clone(),
+                };
+                if target.pass.is_empty()
+                    && let Some(old) = &self.settings.qb
+                    && old.base == target.base
+                    && old.user == target.user
+                {
+                    target.pass.clone_from(&old.pass);
+                }
+                settings.qb = Some(target.clone());
+                self.start();
+                background(
+                    cx,
+                    move || Qb::connect(&target),
+                    move |app, res, _| {
+                        app.busy = false;
+                        match res {
+                            Ok((q, t)) => {
+                                if !app.save_settings(settings) {
+                                    return;
+                                }
+                                app.flash(format!("已连接 qBittorrent {}", q.version), false);
+                                app.qb = Some(q);
+                                app.tasks = t;
+                                app.status = None;
+                                app.hide();
+                            }
+                            Err(e) => app.error = Some(e.to_string()),
+                        }
+                    },
+                )
+            }
+            send => {
+                let Some(q) = self.qb.clone() else {
+                    self.error = Some("下载器已断开，请重新连接".into());
+                    return;
+                };
+                let (path, category, tags) = (val(0), val(1), val(2));
+                let id = if let Form::Send(i) = &send {
+                    Some(i.id.clone())
+                } else {
+                    None
+                };
+                self.start();
+                background(
+                    cx,
+                    move || {
+                        let expected = if let Form::Send(item) = &send {
+                            item.hash.clone()
+                        } else {
+                            None
+                        };
+                        let data = payload(send)?;
+                        if let Some(expected) = expected {
+                            ensure!(
+                                crate::torrent::hashes(&data)?.contains(&expected),
+                                "下载的种子与订阅中标注的哈希不同，已取消发送"
+                            );
+                        }
+                        q.add(data, path, category, tags)
+                    },
+                    move |app, res, _| {
+                        app.busy = false;
+                        match res {
+                            Ok((tasks, hash, added)) => {
+                                app.tasks = tasks;
+                                app.active_task = hash.clone();
+                                app.hide();
+                                app.flash(
+                                    if added {
+                                        "已在 NAS 确认下载任务"
+                                    } else {
+                                        "任务已存在，已跳过重复提交"
+                                    },
+                                    false,
+                                );
+                                if let Some(key) = id {
+                                    app.library.sent.insert(key, hash);
+                                    if app.library.save().is_err() {
+                                        app.flash("任务已确认，但本地记录写入失败", true)
+                                    }
+                                }
+                            }
+                            Err(e) => app.error = Some(e.to_string()),
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn payload(send: Form) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    match send {
+        Form::Send(i) => feed::fetch(&i.url.ok_or_else(|| anyhow!("缺少种子链接"))?, LIMIT),
+        Form::Local(path) => {
+            ensure!(
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("torrent")),
+                "请选择 .torrent 文件"
+            );
+            ensure!(
+                path.is_file() && path.metadata()?.len() <= LIMIT,
+                "种子文件过大或不可读"
+            );
+            Ok(std::fs::read(path)?)
+        }
+        _ => unreachable!(),
+    }
+}
