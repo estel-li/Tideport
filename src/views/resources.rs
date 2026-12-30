@@ -76,9 +76,6 @@ fn cover(i: &Item, image: Option<Arc<RenderImage>>, width: f32, height: f32, ful
         ))
         .relative()
         .gap(px(6.));
-    if i.kind == "18+" {
-        return base.child(ic("lock", 18., WHITE));
-    }
     let vinyl = i.kind == "音乐";
     let diameter = if vinyl { width * 0.79 } else { width * 0.65 };
     if vinyl {

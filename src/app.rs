@@ -380,12 +380,11 @@ impl Desk {
         i: &Item,
         cx: &mut Context<Self>,
     ) -> Option<std::sync::Arc<RenderImage>> {
-        if i.kind == "18+"
-            || self
-                .settings
-                .feeds
-                .iter()
-                .any(|f| f.label == i.source && f.no_art)
+        if self
+            .settings
+            .feeds
+            .iter()
+            .any(|f| f.label == i.source && f.no_art)
         {
             return None;
         }

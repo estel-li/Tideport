@@ -284,7 +284,6 @@ pub fn extract(
     detail: &str,
     kind: &str,
 ) -> (String, Meta) {
-    let adult = kind == "18+";
     let (raw, sub) = split_title(title, category);
     let mut m = Meta {
         original: clean(title, 500),
@@ -302,16 +301,10 @@ pub fn extract(
     {
         m.detail = format!("https://{}{}", link.host_str().unwrap(), link.path());
     }
-    let desc = if adult {
-        Description::default()
-    } else {
-        description(html)
-    };
-    if !adult {
-        m.poster = crate::covers::approved(picture).unwrap_or(desc.picture);
-        if !m.poster.is_empty() {
-            m.poster_key = crate::covers::key(&m.poster)
-        }
+    let desc = description(html);
+    m.poster = crate::covers::approved(picture).unwrap_or(desc.picture);
+    if !m.poster.is_empty() {
+        m.poster_key = crate::covers::key(&m.poster)
     }
     let refs = format!("{}\n{}", desc.refs, desc.text);
     if let Some(cap) = re!(r"(?i)https?://movie\.douban\.com/subject/(\d{3,12})\b").captures(&refs)

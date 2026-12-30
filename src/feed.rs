@@ -584,6 +584,42 @@ fn live_subscription() {
 #[cfg(test)]
 mod regressions {
     use super::*;
+
+    #[test]
+    fn separate_category_uses_the_same_cover_sources_and_cache_keys() {
+        let feed = Feed {
+            label: "test".into(),
+            url: "https://rss.m-team.cc/fixture".into(),
+            ..Default::default()
+        };
+        let xml = r#"<rss xmlns:media="http://search.yahoo.com/mrss/"><channel>
+            <item><title>Landscape</title><category>AV(有碼)/HD Censored</category>
+              <media:thumbnail url="https://img.m-team.cc/landscape.webp"/>
+              <description><![CDATA[<img src="https://img.m-team.cc/other.jpg"/>]]></description>
+            </item>
+            <item><title>Forest</title><category>18+</category>
+              <description><![CDATA[<img data-src="https://img3.pixhost.to/forest.jpg"/>]]></description>
+            </item>
+            <item><title>Sea</title><category>18+</category>
+              <description><![CDATA[<img src="https://img.m-team.cc/sea.png?passkey=SECRET"/>]]></description>
+            </item>
+        </channel></rss>"#;
+        let items = parse(xml, &feed).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|item| item.kind == "18+"));
+        for (item, url, first_party) in [
+            (&items[0], "https://img.m-team.cc/landscape.webp", true),
+            (&items[1], "https://img3.pixhost.to/forest.jpg", false),
+        ] {
+            assert_eq!(item.meta.poster, url);
+            assert_eq!(item.meta.poster_key, crate::covers::key(url));
+            assert_eq!(item.meta.station_image, first_party);
+            assert!(!serde_json::to_string(item).unwrap().contains(url));
+        }
+        assert!(items[2].meta.poster_key.is_empty());
+        assert!(!serde_json::to_string(&items).unwrap().contains("SECRET"));
+    }
+
     #[test]
     fn publisher_category_overrides_strings_in_release() {
         for (raw, label) in [
