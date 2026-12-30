@@ -1,0 +1,537 @@
+//! The feed window is a delta, not a list of deletions. SQLite owns the
+//! history. Connection settings and the archive key live in macOS Keychain.
+use crate::{feed::Item, store::Feed};
+use anyhow::{Context, Result, anyhow, ensure};
+use directories::ProjectDirs;
+use ring::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use security_framework::passwords::{get_generic_password, set_generic_password};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::Duration,
+};
+
+const SERVICE: &str = "app.tideport.desktop.archive";
+const ACCOUNT: &str = "archive-v1";
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS feeds(
+    source TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    last_success INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS entries(
+    source TEXT NOT NULL REFERENCES feeds(source),
+    id TEXT NOT NULL,
+    published INTEGER NOT NULL,
+    first_seen INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL,
+    fingerprint BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    PRIMARY KEY(source,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS by_date ON entries(source,published DESC);
+CREATE TABLE IF NOT EXISTS posters(
+    key TEXT PRIMARY KEY,
+    jpeg BLOB NOT NULL,
+    saved_at INTEGER NOT NULL
+) WITHOUT ROWID;
+PRAGMA user_version=1;";
+
+#[derive(Clone)]
+pub struct Archive(Arc<Inner>);
+struct Inner {
+    conn: Mutex<Connection>,
+    key: OnceLock<LessSafeKey>,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub items: Vec<Item>,
+    pub last: Option<i64>,
+}
+
+pub struct Delta {
+    pub changed: Vec<Item>,
+    pub inserted: HashSet<String>,
+    pub synced_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    item: Item,
+    // These are deliberately skipped in the existing JSON favorites format.
+    download: Option<String>,
+    poster: String,
+    detail: String,
+    station_image: bool,
+}
+
+impl Record {
+    fn encode(item: &Item) -> Result<Vec<u8>> {
+        let mut row = Self {
+            item: item.clone(),
+            download: item.url.clone(),
+            poster: item.meta.poster.clone(),
+            detail: item.meta.detail.clone(),
+            station_image: item.meta.station_image,
+        };
+        // A local rename should not rewrite every archived row.
+        row.item.source.clear();
+        Ok(serde_json::to_vec(&row)?)
+    }
+    fn decode(bytes: &[u8], label: &str) -> Result<Item> {
+        let mut row: Self = serde_json::from_slice(bytes)?;
+        row.item.source = label.into();
+        row.item.url = row.download;
+        let meta = Arc::make_mut(&mut row.item.meta);
+        meta.poster = row.poster;
+        meta.detail = row.detail;
+        meta.station_image = row.station_image;
+        Ok(row.item)
+    }
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0; N];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| anyhow!("无法生成归档密钥或随机数"))?;
+    Ok(buf)
+}
+fn cipher(key: &[u8]) -> Result<LessSafeKey> {
+    Ok(LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow!("归档密钥无效"))?,
+    ))
+}
+fn seal(key: &LessSafeKey, aad: &str, mut plain: Vec<u8>) -> Result<Vec<u8>> {
+    let nonce = random::<12>()?;
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(aad.as_bytes()),
+        &mut plain,
+    )
+    .map_err(|_| anyhow!("无法加密订阅条目"))?;
+    plain.extend_from_slice(&nonce);
+    Ok(plain)
+}
+fn unseal<'a>(key: &LessSafeKey, aad: &str, data: &'a mut [u8]) -> Result<&'a [u8]> {
+    let offset = data.len().checked_sub(12).context("归档内容不完整")?;
+    let (body, n) = data.split_at_mut(offset);
+    let nonce = Nonce::try_assume_unique_for_key(n).map_err(|_| anyhow!("归档内容不完整"))?;
+    key.open_in_place(nonce, Aad::from(aad.as_bytes()), body)
+        .map(|p| &*p)
+        .map_err(|_| anyhow!("归档无法解密，请检查钥匙串和本机数据库"))
+}
+
+impl Archive {
+    pub fn open() -> Result<Self> {
+        let dirs =
+            ProjectDirs::from("app", "Tideport", "Tideport").context("找不到应用数据目录")?;
+        Self::at(&dirs.data_local_dir().join("archive.sqlite3"))
+    }
+    pub(crate) fn at(path: &Path) -> Result<Self> {
+        fs::create_dir_all(path.parent().context("归档路径无效")?)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(4))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        )?;
+        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version <= 1, "归档由更新版本创建，请更新汐港");
+        if version == 0 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
+        }
+        Ok(Self(Arc::new(Inner {
+            conn: Mutex::new(conn),
+            key: OnceLock::new(),
+        })))
+    }
+    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("本地数据库暂时不可用"))
+    }
+    // Caller holds the DB mutex. Never replace a missing key for existing data.
+    fn key(&self, db: &Connection) -> Result<&LessSafeKey> {
+        if let Some(key) = self.0.key.get() {
+            return Ok(key);
+        }
+        let bytes = match get_generic_password(SERVICE, ACCOUNT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.code() == -25300 => {
+                let exists: bool =
+                    db.query_row("SELECT EXISTS(SELECT 1 FROM entries)", [], |r| r.get(0))?;
+                ensure!(!exists, "钥匙串中缺少订阅归档密钥");
+                let bytes = random::<32>()?;
+                set_generic_password(SERVICE, ACCOUNT, &bytes)
+                    .context("无法将归档密钥保存到钥匙串")?;
+                bytes.to_vec()
+            }
+            Err(_) => anyhow::bail!("无法读取订阅归档密钥，请允许访问钥匙串"),
+        };
+        let _ = self.0.key.set(cipher(&bytes)?);
+        self.0.key.get().context("归档密钥初始化失败")
+    }
+    // Original profiles used the display label in the item hash. Freeze that
+    // namespace once, preserving favorites after subsequent display renames.
+    pub fn identify(&self, f: &mut Feed, new_feed: bool) -> Result<()> {
+        let source = f.archive_id();
+        let known: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT namespace FROM feeds WHERE source=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        f.namespace = known.unwrap_or_else(|| if new_feed { source } else { f.label.clone() });
+        Ok(())
+    }
+    fn decode_entry(
+        &self,
+        db: &Connection,
+        source: &str,
+        id: &str,
+        label: &str,
+        mut bytes: Vec<u8>,
+    ) -> Result<Item> {
+        let data = unseal(self.key(db)?, &format!("{source}/{id}"), &mut bytes)?;
+        let item = Record::decode(data, label)?;
+        ensure!(item.id == id, "本地条目标识不匹配");
+        Ok(item)
+    }
+
+    pub fn restore(&self, f: &Feed) -> Result<Snapshot> {
+        let source = f.archive_id();
+        let db = self.db()?;
+        let last = db
+            .query_row(
+                "SELECT last_success FROM feeds WHERE source=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut items = Vec::new();
+        if last.is_some() {
+            let mut stmt = db.prepare(
+                "SELECT id,payload FROM entries WHERE source=?1 ORDER BY published DESC",
+            )?;
+            let mut rows = stmt.query([&source])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                items.push(self.decode_entry(&db, &source, &id, &f.label, row.get(1)?)?);
+            }
+        }
+        Ok(Snapshot { items, last })
+    }
+
+    pub fn merge(&self, f: &Feed, items: Vec<Item>, now: i64) -> Result<Delta> {
+        let source = f.archive_id();
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO feeds(source,namespace,last_success) VALUES(?,?,?)
+            ON CONFLICT(source) DO UPDATE SET last_success=excluded.last_success",
+            params![source, f.scope(), now],
+        )?;
+        let mut changed = vec![];
+        let mut inserted = HashSet::new();
+        {
+            let mut find = tx.prepare("SELECT fingerprint FROM entries WHERE source=? AND id=?")?;
+            let mut upsert = tx.prepare(
+                "INSERT INTO entries(source,id,published,first_seen,changed_at,fingerprint,payload)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET
+                published=excluded.published,changed_at=excluded.changed_at,
+                fingerprint=excluded.fingerprint,payload=excluded.payload",
+            )?;
+            for mut item in items {
+                ensure!(
+                    item.source == f.label && !item.id.starts_with("demo-"),
+                    "订阅来源不匹配"
+                );
+                let old: Option<Vec<u8>> = find
+                    .query_row(params![source, item.id], |row| row.get(0))
+                    .optional()?;
+                let mut bytes = Record::encode(&item)?;
+                let mut digest = Sha256::digest(&bytes);
+                if old.as_deref() == Some(&digest[..]) {
+                    continue;
+                }
+                // A shortened description in a later window must not orphan
+                // an already archived poster.
+                if old.is_some() && item.meta.poster_key.is_empty() {
+                    let data = tx.query_row(
+                        "SELECT payload FROM entries WHERE source=? AND id=?",
+                        params![source, item.id],
+                        |row| row.get(0),
+                    )?;
+                    let prev = self.decode_entry(&tx, &source, &item.id, &f.label, data)?;
+                    if !prev.meta.poster_key.is_empty() {
+                        let m = Arc::make_mut(&mut item.meta);
+                        m.poster.clone_from(&prev.meta.poster);
+                        m.poster_key.clone_from(&prev.meta.poster_key);
+                        m.station_image = prev.meta.station_image;
+                        bytes = Record::encode(&item)?;
+                        digest = Sha256::digest(&bytes);
+                        if old.as_deref() == Some(&digest[..]) {
+                            continue;
+                        }
+                    }
+                }
+                let data = seal(self.key(&tx)?, &format!("{source}/{}", item.id), bytes)?;
+                upsert.execute(params![
+                    source,
+                    item.id,
+                    item.time,
+                    now,
+                    now,
+                    &digest[..],
+                    data
+                ])?;
+                if old.is_none() {
+                    inserted.insert(item.id.clone());
+                }
+                changed.push(item);
+            }
+        }
+        tx.commit()?;
+        Ok(Delta {
+            changed,
+            inserted,
+            synced_at: now,
+        })
+    }
+    pub fn poster(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db()?
+            .query_row("SELECT jpeg FROM posters WHERE key=?", [key], |r| r.get(0))
+            .optional()?)
+    }
+    pub fn store_poster(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO posters(key,jpeg,saved_at) VALUES(?,?,unixepoch())
+            ON CONFLICT(key) DO UPDATE SET jpeg=excluded.jpeg,saved_at=excluded.saved_at
+            WHERE posters.jpeg!=excluded.jpeg",
+            params![key, data],
+        )?;
+        Ok(())
+    }
+    pub fn poster_keys(&self) -> Result<HashSet<String>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT key FROM posters")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{covers, feed};
+    use tempfile::tempdir;
+
+    fn test_db(path: &Path) -> Archive {
+        let archive = Archive::at(path).unwrap();
+        // Isolate tests from the user's Keychain, including on a fresh install.
+        assert!(archive.0.key.set(cipher(&[23; 32]).unwrap()).is_ok());
+        archive
+    }
+    fn source() -> Feed {
+        Feed {
+            label: "样例".into(),
+            url: "https://rss.m-team.cc/fixture?sign=SUBSCRIPTION_SECRET".into(),
+            ..Default::default()
+        }
+    }
+    fn item(f: &Feed, id: &str, title: &str) -> Item {
+        let s = format!(
+            r#"<rss><channel><item>
+        <title>{title}</title><guid>{id}</guid>
+        <category>Movie/HD</category><link>https://kp.m-team.cc/detail/12345</link>
+        <enclosure length="12345678" url="https://example.org/download/{id}?key=DOWNLOAD_SECRET"/>
+        <description><![CDATA[<img src="https://img.m-team.cc/cover.jpg"><br/>◎导演　示例导演]]></description>
+        </item></channel></rss>"#
+        );
+        feed::parse(&s, f).unwrap().remove(0)
+    }
+
+    #[test]
+    fn overlapping_windows_and_empty_feed_survive_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        let f = source();
+        let a = item(&f, "a", "FIRST_EXAMPLE");
+        let b = item(&f, "b", "OLD");
+        let updated = item(&f, "b", "EDITED");
+        let c = item(&f, "c", "NEW");
+        {
+            let db = test_db(&path);
+            let delta = db.merge(&f, vec![a.clone(), b.clone()], 100).unwrap();
+            assert_eq!(delta.inserted.len(), 2);
+            let delta = db.merge(&f, vec![updated.clone(), c.clone()], 110).unwrap();
+            assert_eq!(delta.inserted, HashSet::from([c.id.clone()]));
+            assert_eq!(delta.changed.len(), 2);
+            let repeat = db.merge(&f, vec![updated.clone(), c], 120).unwrap();
+            assert!(repeat.inserted.is_empty() && repeat.changed.is_empty());
+            db.merge(&f, vec![], 130).unwrap();
+            let times: (i64, i64) = db
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT first_seen,changed_at FROM entries WHERE id=?",
+                    [&b.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(times, (100, 110));
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let bytes = fs::read(entry.unwrap().path()).unwrap();
+                for secret in [
+                    "SUBSCRIPTION_SECRET",
+                    "DOWNLOAD_SECRET",
+                    "FIRST_EXAMPLE",
+                    "img.m-team.cc",
+                ] {
+                    assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+                }
+            }
+        }
+        let db = test_db(&path);
+        let local = db.restore(&f).unwrap();
+        assert_eq!(local.last, Some(130));
+        assert_eq!(local.items.len(), 3);
+        let edited = local.items.iter().find(|i| i.id == b.id).unwrap();
+        assert_eq!(edited.title, updated.title);
+        let old = local.items.iter().find(|i| i.id == a.id).unwrap();
+        assert_eq!(old.url, a.url);
+        assert_eq!(old.meta.director, "示例导演");
+        assert_eq!(old.meta.detail, "https://kp.m-team.cc/detail/12345");
+        assert_eq!(old.meta.poster, "https://img.m-team.cc/cover.jpg");
+        assert!(old.meta.station_image);
+    }
+    #[test]
+    fn archive_namespace_survives_rename_without_mixing_addresses() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("db.sqlite3"));
+        let mut f = source();
+        db.identify(&mut f, false).unwrap();
+        let a = item(&f, "same", "Original");
+        db.merge(&f, vec![a.clone()], 100).unwrap();
+        f.label = "改名".into();
+        db.identify(&mut f, true).unwrap();
+        assert_eq!(item(&f, "same", "Original").id, a.id);
+        assert_eq!(db.restore(&f).unwrap().items[0].source, "改名");
+        let mut other = source();
+        other.url.push_str("&category=another");
+        db.identify(&mut other, true).unwrap();
+        assert!(db.restore(&other).unwrap().items.is_empty());
+        let b = item(&other, "same", "Other");
+        assert_ne!(b.id, a.id);
+        db.merge(&other, vec![b], 120).unwrap();
+        assert_eq!(db.restore(&f).unwrap().items[0].title, "Original");
+    }
+
+    #[test]
+    fn renewed_signatures_and_sparse_updates_preserve_history() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("db.sqlite3"));
+        let mut f = source();
+        f.url = "https://rss.m-team.cc/api/rss/fetch?uid=1&t=1&sign=old&type=movies".into();
+        db.identify(&mut f, true).unwrap();
+        let first = item(&f, "1", "Original");
+        db.merge(&f, vec![first.clone()], 1).unwrap();
+        f.url = "https://rss.m-team.cc/api/rss/fetch?sign=renewed&uid=1&type=movies&t=2".into();
+        db.identify(&mut f, true).unwrap();
+        let mut updated = item(&f, "1", "Updated");
+        let m = Arc::make_mut(&mut updated.meta);
+        m.poster.clear();
+        m.poster_key.clear();
+        updated.url = Some("https://example.org/download/renewed".into());
+        let delta = db.merge(&f, vec![updated.clone()], 2).unwrap();
+        assert!(delta.inserted.is_empty());
+        let local = db.restore(&f).unwrap().items;
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].meta.poster_key, first.meta.poster_key);
+        assert_eq!(local[0].url, updated.url);
+        f.url = f.url.replace("uid=1", "uid=2");
+        assert!(db.restore(&f).unwrap().items.is_empty());
+    }
+    #[test]
+    fn failed_batch_rolls_back_rows_and_timestamp() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("db.sqlite3"));
+        let f = source();
+        db.merge(&f, vec![item(&f, "1", "Keep")], 10).unwrap();
+        assert!(
+            db.merge(
+                &f,
+                vec![item(&f, "2", "discard"), feed::samples().remove(0)],
+                20
+            )
+            .is_err()
+        );
+        let snapshot = db.restore(&f).unwrap();
+        assert_eq!(snapshot.last, Some(10));
+        assert_eq!(snapshot.items.len(), 1);
+    }
+
+    #[test]
+    fn one_poster_is_shared_and_decoded_offline_after_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offline.sqlite3");
+        let f = source();
+        let items = vec![item(&f, "one", "A"), item(&f, "two", "B")];
+        let key = items[0].meta.poster_key.clone();
+        let mut jpeg = Vec::new();
+        let sample = image::RgbImage::from_pixel(90, 120, image::Rgb([32, 100, 161]));
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&sample)
+            .unwrap();
+        {
+            let db = test_db(&path);
+            db.merge(&f, items, 1).unwrap();
+            db.store_poster(&key, &jpeg).unwrap();
+            db.store_poster(&key, &jpeg).unwrap();
+            assert_eq!(db.poster_keys().unwrap().len(), 1);
+        }
+        let db = test_db(&path);
+        for i in db.restore(&f).unwrap().items {
+            let poster = covers::read(&db, &i.meta.poster_key, "", false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(poster.size(0).width.0, 90);
+            assert_eq!(poster.size(0).height.0, 120);
+        }
+    }
+    #[test]
+    fn damaged_archive_does_not_silently_drop_items() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("db.sqlite3"));
+        let f = source();
+        db.merge(&f, vec![item(&f, "1", "Example")], 10).unwrap();
+        db.db()
+            .unwrap()
+            .execute("UPDATE entries SET payload=x'000102'", [])
+            .unwrap();
+        assert!(db.restore(&f).is_err());
+    }
+}

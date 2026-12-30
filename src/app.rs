@@ -1,4 +1,5 @@
 use crate::{
+    archive::{Archive, Delta, Snapshot},
     feed::{self, Item, KINDS},
     qb::{Qb, Task as Download},
     store::{Endpoint, Feed, Library, Settings},
@@ -9,6 +10,7 @@ use gpui_component::input::{InputEvent, InputState};
 use std::{
     collections::HashSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -31,13 +33,15 @@ pub enum Form {
 pub struct Desk {
     pub focus: FocusHandle,
     pub covers: crate::covers::Covers,
+    pub archive: Option<Archive>,
+    pub restoring: bool,
     pub enlarged: Option<std::sync::Arc<RenderImage>>,
     pub search: Entity<InputState>,
     pub page: Page,
     pub settings: Settings,
     pub library: Library,
-    pub items: Vec<Item>,
-    pub visible: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
+    pub visible: Vec<Arc<Item>>,
     pub selected: String,
     pub filter: usize,
     pub order: usize,
@@ -106,6 +110,8 @@ impl Desk {
         let mut app = Self {
             focus: cx.focus_handle(),
             covers: Default::default(),
+            archive: None,
+            restoring: true,
             enlarged: None,
             search,
             page: Page::All,
@@ -140,11 +146,10 @@ impl Desk {
             generation: 0,
         };
         if app.demo() {
-            app.items = feed::samples();
+            app.items = feed::samples().into_iter().map(Arc::new).collect();
             app.rebuild(cx)
-        } else {
-            app.sync(false, cx)
         }
+        app.restore_archive(cx);
         app.poll(true, cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -157,7 +162,7 @@ impl Desk {
                             app.notice = None;
                             cx.notify()
                         }
-                        if !app.demo() {
+                        if !app.demo() && !app.busy {
                             app.sync(true, cx)
                         }
                         if app.qb.is_some() {
@@ -173,6 +178,64 @@ impl Desk {
         .detach();
         app
     }
+    fn restore_archive(&self, cx: &mut Context<Self>) {
+        let mut feeds = self.settings.feeds.clone();
+        background(
+            cx,
+            move || -> Result<_> {
+                let db = Archive::open()?;
+                let mut history = Vec::new();
+                for f in &mut feeds {
+                    db.identify(f, false)?;
+                    history.push(db.restore(f)?);
+                }
+                let keys = db.poster_keys()?;
+                Ok((db, feeds, history, keys))
+            },
+            |app, res, cx| {
+                app.restoring = false;
+                match res {
+                    Ok((db, feeds, history, keys)) => {
+                        app.archive = Some(db);
+                        app.covers.stored = keys;
+                        for (f, snapshot) in feeds.iter().zip(history) {
+                            app.restore_feed(&f.label, snapshot);
+                        }
+                        app.settings.feeds = feeds;
+                        if !app.demo() {
+                            app.rebuild(cx);
+                            app.sync(false, cx);
+                        }
+                        app.queue_posters(cx);
+                    }
+                    Err(e) => app.flash(format!("无法打开订阅归档，已暂停同步。{e}"), true),
+                }
+            },
+        );
+    }
+    fn restore_feed(&mut self, source: &str, snapshot: Snapshot) {
+        if let Some(last) = snapshot.last {
+            self.schedule.restore(source, last);
+        }
+        self.items.extend(snapshot.items.into_iter().map(Arc::new));
+    }
+    fn queue_posters(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = &self.archive else { return };
+        let disabled: HashSet<_> = self
+            .settings
+            .feeds
+            .iter()
+            .filter(|f| f.no_art)
+            .map(|f| f.label.as_str())
+            .collect();
+        let posters = self
+            .items
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|i| !disabled.contains(i.source.as_str()))
+            .map(|i| i.meta.as_ref());
+        self.covers.prefetch(db, posters, cx);
+    }
     pub fn demo(&self) -> bool {
         self.settings.feeds.is_empty()
     }
@@ -182,7 +245,7 @@ impl Desk {
     }
     pub fn rebuild(&mut self, cx: &App) {
         let query = self.search.read(cx).value().to_lowercase();
-        let matches = |i: &&Item| {
+        let matches = |i: &Item| {
             if let Page::Site(label) = &self.page
                 && &i.source != label
             {
@@ -215,7 +278,7 @@ impl Desk {
             .to_lowercase();
             query.split_whitespace().all(|term| haystack.contains(term))
         };
-        self.visible = self.items.iter().filter(matches).cloned().collect();
+        self.visible = self.items.iter().filter(|i| matches(i)).cloned().collect();
         if self.page == Page::Stars {
             let live: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
             self.visible.extend(
@@ -223,8 +286,9 @@ impl Desk {
                     .stars
                     .values()
                     .filter(|i| !i.id.starts_with("demo-") && !live.contains(i.id.as_str()))
-                    .filter(matches)
-                    .cloned(),
+                    .filter(|i| matches(i))
+                    .cloned()
+                    .map(Arc::new),
             );
         }
         self.visible.sort_by_key(|i| {
@@ -300,6 +364,12 @@ impl Desk {
         }
         if self.page == Page::Tasks {
             self.poll(true, cx)
+        } else if self.archive.is_none() {
+            self.flash("正在重新读取本地归档", false);
+            if !self.restoring {
+                self.restoring = true;
+                self.restore_archive(cx)
+            }
         } else if self.demo() {
             self.flash("当前为示例资源，添加订阅后即可同步", false)
         } else {
@@ -308,6 +378,9 @@ impl Desk {
         cx.notify()
     }
     fn sync(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if self.archive.is_none() {
+            return;
+        }
         let now = chrono::Utc::now().timestamp();
         for feed in &self.settings.feeds {
             if !automatic
@@ -326,53 +399,99 @@ impl Desk {
                 cx,
                 move || feed::load(&f),
                 move |app, response, cx| {
-                    let Some(current) = app.settings.feeds.iter().find(|f| f.label == source)
-                    else {
-                        return;
-                    };
-                    let previous = app
-                        .schedule
-                        .state(&source)
-                        .is_some_and(|s| s.last.is_some());
-                    if !app.schedule.complete(
-                        &source,
-                        token,
-                        current.minutes,
-                        chrono::Utc::now().timestamp(),
-                        response.as_ref().err().map(ToString::to_string),
-                    ) {
+                    if !app.schedule.current(&source, token) {
                         return;
                     }
                     match response {
-                        Ok(mut items) => {
-                            let old: HashSet<_> = app
-                                .items
-                                .iter()
-                                .filter(|i| i.source == source)
-                                .map(|i| i.id.clone())
-                                .collect();
-                            app.fresh.retain(|id| !old.contains(id));
-                            if previous {
-                                app.fresh.extend(
-                                    items
-                                        .iter()
-                                        .filter(|i| !old.contains(&i.id))
-                                        .map(|i| i.id.clone()),
-                                );
-                            }
-                            app.items.retain(|i| i.source != source);
-                            app.items.append(&mut items);
-                            if app.notice.as_ref().is_some_and(|(text, bad)| {
-                                *bad && text.starts_with(&format!("{source} · "))
-                            }) {
-                                app.notice = None;
-                            }
-                            app.rebuild(cx);
-                        }
-                        Err(e) => app.flash(format!("{source} · {e}"), true),
+                        Ok(items) => app.persist(source, token, items, cx),
+                        Err(e) => app.finish_sync(&source, token, Err(e), cx),
                     }
                 },
-            )
+            );
+        }
+    }
+    fn persist(&mut self, source: String, token: u64, items: Vec<Item>, cx: &mut Context<Self>) {
+        let Some(db) = self.archive.clone() else {
+            return;
+        };
+        let Some(f) = self
+            .settings
+            .feeds
+            .iter()
+            .find(|f| f.label == source)
+            .cloned()
+        else {
+            return;
+        };
+        background(
+            cx,
+            move || db.merge(&f, items, chrono::Utc::now().timestamp()),
+            move |app, result, cx| {
+                app.finish_sync(&source, token, result, cx);
+            },
+        );
+    }
+    fn finish_sync(
+        &mut self,
+        source: &str,
+        token: u64,
+        result: Result<Delta>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.settings.feeds.iter().find(|f| f.label == source) else {
+            return;
+        };
+        let previous = self
+            .schedule
+            .state(source)
+            .is_some_and(|s| s.last.is_some());
+        let now = result
+            .as_ref()
+            .map_or_else(|_| chrono::Utc::now().timestamp(), |d| d.synced_at);
+        if !self.schedule.complete(
+            source,
+            token,
+            current.minutes,
+            now,
+            result.as_ref().err().map(ToString::to_string),
+        ) {
+            return;
+        }
+        match result {
+            Ok(delta) => {
+                let replaced: HashSet<_> = delta.changed.iter().map(|i| i.id.as_str()).collect();
+                self.items.retain(|i| {
+                    if i.source != source {
+                        return true;
+                    }
+                    self.fresh.remove(&i.id);
+                    !replaced.contains(i.id.as_str())
+                });
+                if previous {
+                    self.fresh.extend(delta.inserted);
+                }
+                let mut updated_stars = false;
+                for item in delta.changed {
+                    if let Some(star) = self.library.stars.get_mut(&item.id) {
+                        *star = item.clone();
+                        updated_stars = true;
+                    }
+                    self.items.push(Arc::new(item));
+                }
+                if updated_stars && !self.locked && self.library.save().is_err() {
+                    self.flash("资源已存入本机，更新收藏快照失败", true);
+                }
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(msg, bad)| *bad && msg.starts_with(&format!("{source} · ")))
+                {
+                    self.notice = None;
+                }
+                self.rebuild(cx);
+                self.queue_posters(cx);
+            }
+            Err(e) => self.flash(format!("{source} · {e}，已保留本地记录"), true),
         }
     }
     pub fn artwork(
@@ -388,7 +507,7 @@ impl Desk {
         {
             return None;
         }
-        self.covers.get(&i.meta, cx)
+        self.covers.get(self.archive.as_ref()?, &i.meta, cx)
     }
     pub fn switch_layout(&mut self, cx: &mut Context<Self>) {
         self.library.grid = !self.library.grid;
@@ -494,6 +613,18 @@ impl Desk {
     }
     pub fn open(&mut self, form: Form, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.enlarged.is_some() {
+            return;
+        }
+        if matches!(form, Form::Feed(_)) && self.archive.is_none() {
+            self.flash(
+                if self.restoring {
+                    "正在读取本机归档，请稍后重试"
+                } else {
+                    "归档不可用，请尝试刷新"
+                },
+                true,
+            );
+            cx.notify();
             return;
         }
         if self.locked {
@@ -618,9 +749,11 @@ impl Desk {
                         return;
                     }
                     self.items.retain(|i| i.source != old.label);
+                    self.covers.reset_queue();
+                    self.queue_posters(cx);
                     self.schedule.forget(&old.label);
                     if self.demo() {
-                        self.items = feed::samples()
+                        self.items = feed::samples().into_iter().map(Arc::new).collect()
                     }
                     self.navigate(Page::All, w, cx);
                 } else {
@@ -637,11 +770,12 @@ impl Desk {
                 self.hide();
             }
             Form::Feed(idx) => {
-                let f = Feed {
+                let mut f = Feed {
                     label: val(0),
                     url: val(1),
                     minutes: self.draft_minutes,
                     no_art: self.draft_no_art,
+                    ..Feed::default()
                 };
                 if f.label.is_empty()
                     || f.label.chars().count() > 24
@@ -651,53 +785,70 @@ impl Desk {
                     self.error = Some("请填写简短的订阅名称和完整订阅地址".into());
                     return;
                 }
-                if settings
-                    .feeds
-                    .iter()
-                    .enumerate()
-                    .any(|(i, x)| Some(i) != idx && (x.label == f.label || x.url == f.url))
-                {
+                if settings.feeds.iter().enumerate().any(|(i, x)| {
+                    Some(i) != idx && (x.label == f.label || x.archive_id() == f.archive_id())
+                }) {
                     self.error = Some("订阅地址或名称已存在".into());
                     return;
                 }
-                let site = f.label.clone();
-                let old = if let Some(i) = idx {
-                    Some(std::mem::replace(&mut settings.feeds[i], f.clone()))
-                } else {
-                    settings.feeds.push(f.clone());
-                    None
+                let Some(db) = self.archive.clone() else {
+                    return;
                 };
-                if let Some(prev) = old.as_ref()
-                    && prev.label == f.label
+                let site = f.label.clone();
+                let old = idx.map(|i| settings.feeds[i].clone());
+                if let (Some(prev), Some(index)) = (&old, idx)
                     && prev.url == f.url
+                    && prev.label == f.label
                 {
-                    let changed = prev.minutes != f.minutes;
+                    f.namespace.clone_from(&prev.namespace);
+                    settings.feeds[index] = f.clone();
                     if !self.save_settings(settings) {
                         return;
                     }
-                    if changed {
+                    if prev.minutes != f.minutes {
                         self.schedule
                             .reschedule(&site, f.minutes, chrono::Utc::now().timestamp());
                     }
                     self.covers.reset_queue();
+                    self.queue_posters(cx);
                     self.hide();
                     self.flash("已更新订阅设置", false);
                     return;
                 }
-                let minutes = f.minutes;
+                if old
+                    .as_ref()
+                    .is_some_and(|p| self.schedule.state(&p.label).is_some_and(|s| s.loading()))
+                {
+                    self.error = Some("此订阅正在刷新，请在同步结束后保存".into());
+                    return;
+                }
                 let demo = self.demo();
                 self.busy = true;
                 self.search.update(cx, |v, cx| {
                     v.set_value("", w, cx);
                     v.set_placeholder("搜索资源、站点或格式", w, cx)
                 });
+                let rename = old.as_ref().is_some_and(|o| o.url == f.url);
+                let same_archive = old
+                    .as_ref()
+                    .is_some_and(|o| o.archive_id() == f.archive_id());
                 background(
                     cx,
-                    move || feed::load(&f),
-                    move |app, res, cx| {
+                    move || -> Result<_> {
+                        db.identify(&mut f, true)?;
+                        let snapshot = db.restore(&f)?;
+                        let items = if rename { None } else { Some(feed::load(&f)?) };
+                        Ok((f, snapshot, items))
+                    },
+                    move |app, result, cx| {
                         app.busy = false;
-                        match res {
-                            Ok(mut items) => {
+                        match result {
+                            Ok((f, snapshot, items)) => {
+                                if let Some(i) = idx {
+                                    settings.feeds[i] = f
+                                } else {
+                                    settings.feeds.push(f)
+                                }
                                 if !app.save_settings(settings) {
                                     return;
                                 }
@@ -707,23 +858,40 @@ impl Desk {
                                 if let Some(old) = old {
                                     app.items.retain(|i| i.source != old.label);
                                     app.schedule.forget(&old.label);
+                                    if same_archive && old.label != site {
+                                        for item in app
+                                            .library
+                                            .stars
+                                            .values_mut()
+                                            .filter(|i| i.source == old.label)
+                                        {
+                                            item.source.clone_from(&site);
+                                        }
+                                        if app.library.save().is_err() {
+                                            app.flash("无法更新收藏中的订阅名称", true)
+                                        }
+                                    }
                                 }
-                                app.flash(format!("已同步 {} 条资源", items.len()), false);
-                                let now = chrono::Utc::now().timestamp();
-                                if let Some(t) = app.schedule.begin(&site, now, true) {
-                                    app.schedule.complete(&site, t, minutes, now, None);
-                                }
-                                app.items.append(&mut items);
-                                app.page = Page::Site(site);
+                                app.restore_feed(&site, snapshot);
+                                app.page = Page::Site(site.clone());
                                 app.filter = 0;
                                 app.only_4k = false;
                                 app.hide();
                                 app.reset_view(cx);
+                                app.queue_posters(cx);
+                                let now = chrono::Utc::now().timestamp();
+                                if let Some(items) = items {
+                                    if let Some(t) = app.schedule.begin(&site, now, true) {
+                                        app.persist(site, t, items, cx)
+                                    }
+                                } else {
+                                    app.schedule.reschedule(&site, app.draft_minutes, now);
+                                }
                             }
                             Err(e) => app.error = Some(e.to_string()),
                         }
                     },
-                )
+                );
             }
             Form::Qb => {
                 let mut target = Endpoint {

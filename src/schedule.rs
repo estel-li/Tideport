@@ -46,6 +46,14 @@ impl Schedule {
     pub fn state(&self, label: &str) -> Option<&State> {
         self.states.get(label)
     }
+    pub fn restore(&mut self, label: &str, last: i64) {
+        self.states.entry(label.to_owned()).or_default().last = Some(last);
+    }
+    pub fn current(&self, label: &str, token: u64) -> bool {
+        self.states
+            .get(label)
+            .is_some_and(|s| s.pending == Some(token))
+    }
     pub fn active(&self) -> bool {
         self.states.values().any(State::loading)
     }

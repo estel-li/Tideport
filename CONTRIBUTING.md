@@ -34,7 +34,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-默认集成测试在本机回环地址模拟 RSS 和 qBittorrent，不依赖个人订阅或 NAS。需要真实订阅的在线测试默认跳过。新增解析规则时，请用虚构标题、保留域名和无效凭据编写回归测试。
+归档测试使用临时 SQLite 文件和测试密钥，不读取个人钥匙串。默认集成测试在本机回环地址模拟 RSS 和 qBittorrent，不依赖个人订阅或 NAS。需要真实订阅的在线测试默认跳过。新增解析规则时，请用虚构标题、保留域名和无效凭据编写回归测试。
 
 ## 代码导航
 
@@ -43,7 +43,8 @@ cargo test --locked
 | `src/main.rs`、`src/views.rs`、`src/views/` | 窗口、快捷键、资源视图和表单 |
 | `src/app.rs`、`src/schedule.rs` | 界面状态、后台请求、刷新和重试 |
 | `src/feed.rs`、`src/metadata.rs` | 订阅解析、分类、元数据提取 |
-| `src/covers.rs` | 图片来源校验、加载、解码和缓存 |
+| `src/covers.rs` | 图片来源校验、后台补齐、解码和显示缓存 |
+| `src/archive.rs` | SQLite schema、条目加密、增量写入、历史恢复和海报存储 |
 | `src/qb.rs`、`src/torrent.rs` | [qBittorrent WebUI API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) 与种子标识 |
 | `src/store.rs` | macOS 钥匙串与本地配置 |
 | `src/integration.rs` | 本机模拟服务与集成测试 |

@@ -45,7 +45,7 @@ impl Desk {
             Form::Forget(Some(i)) => (
                 "移除订阅",
                 format!(
-                    "从本机移除「{}」和对应的订阅地址。已有收藏和 NAS 下载任务将保留。",
+                    "移除「{}」后停止同步，保留本地归档、收藏和 NAS 任务。重新添加相同地址可恢复历史。",
                     self.settings.feeds[*i].label
                 ),
                 &[],
@@ -143,7 +143,7 @@ impl Desk {
                                     v.bg(rgb(BLUE)).child(ic("icons/check.svg", 13., WHITE))
                                 }),
                         )
-                        .child(label("加载简介中的封面图片", 13., TEXT))
+                        .child(label("下载并保存订阅海报", 13., TEXT))
                         .child(label("仅请求可信图床", 12., MUTED))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.draft_no_art = !app.draft_no_art;

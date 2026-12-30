@@ -22,3 +22,11 @@ library.tmp
 *.p12
 *.key
 *.pem
+
+# Local subscription archive and SQLite journals
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*

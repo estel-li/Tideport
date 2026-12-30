@@ -1,6 +1,7 @@
 //! Only fetch HTTPS artwork from known image hosts. No feed cookies, account
-//! headers, or signed URLs are shared. The disk cache contains scaled JPEGs only.
-use crate::{app::Desk, metadata::Meta};
+//! headers, or signed URLs are shared. SQLite stores one scaled JPEG per image URL.
+use crate::{app::Desk, archive::Archive, metadata::Meta};
+use anyhow::{Context as _, Result};
 use directories::ProjectDirs;
 use gpui::{Context, RenderImage};
 use image::{DynamicImage, ImageReader, Limits, codecs::jpeg::JpegEncoder};
@@ -9,17 +10,15 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{Cursor, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    io::{Cursor, Read},
+    path::PathBuf,
     sync::{Arc, LazyLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use url::Url;
 
 const MAX_BYTES: u64 = 6 * 1024 * 1024;
 const MAX_TEXTURES: usize = 72;
-const TTL: Duration = Duration::from_secs(30 * 86400);
 static HTTP: LazyLock<Option<Client>> = LazyLock::new(|| {
     Client::builder()
         .redirect(Policy::custom(|a| {
@@ -103,60 +102,15 @@ pub fn key(url: &str) -> String {
 fn directory() -> Option<PathBuf> {
     ProjectDirs::from("app", "Tideport", "Tideport").map(|d| d.cache_dir().join("posters"))
 }
-fn fresh(path: &Path) -> bool {
-    path.metadata().ok().is_some_and(|m| {
-        m.len() <= MAX_BYTES
-            && m.modified()
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|e| e < TTL)
-    })
+// Only import a matching legacy thumbnail. Never delete pre-upgrade files.
+fn legacy(key: &str) -> Option<DynamicImage> {
+    let path = directory()?.join(format!("{key}.jpg"));
+    if path.metadata().ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    decode(fs::read(path).ok()?)
 }
 
-fn prune(dir: &Path) {
-    let Ok(files) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = files
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|s| s == "jpg"))
-        .filter_map(|e| {
-            Some((
-                e.metadata().ok()?.modified().ok()?,
-                e.path(),
-                e.metadata().ok()?.len(),
-            ))
-        })
-        .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let mut bytes = 0;
-    for (date, path, size) in entries {
-        bytes += size;
-        if bytes > 128 * 1024 * 1024
-            || SystemTime::now().duration_since(date).unwrap_or_default() > TTL
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-fn save(dir: &Path, path: &Path, img: &DynamicImage) {
-    if fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let tmp = path.with_extension("partial");
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-    {
-        let mut enc = JpegEncoder::new_with_quality(&mut f, 88);
-        if enc.encode_image(&img.to_rgb8()).is_ok() && f.flush().is_ok() {
-            let _ = fs::rename(&tmp, path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-}
 fn decode(data: Vec<u8>) -> Option<DynamicImage> {
     let mut r = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
@@ -214,40 +168,113 @@ fn download(url: &str, station_image: bool) -> Option<DynamicImage> {
     decode(data)
 }
 
-pub fn read(key: &str, url: &str, station_image: bool) -> Option<Arc<RenderImage>> {
+pub fn read(
+    db: &Archive,
+    key: &str,
+    url: &str,
+    station_image: bool,
+) -> Result<Option<Arc<RenderImage>>> {
     if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
+        return Ok(None);
     }
-    let dir = directory()?;
-    let path = dir.join(format!("{key}.jpg"));
-    static CLEAN: std::sync::Once = std::sync::Once::new();
-    CLEAN.call_once(|| prune(&dir));
-    let data = if fresh(&path) {
-        fs::read(&path).ok().and_then(decode)
+    let image = if let Some(img) = db.poster(key)?.and_then(decode) {
+        img
     } else {
-        None
+        let Some(picture) = legacy(key).or_else(|| download(url, station_image)) else {
+            return Ok(None);
+        };
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode_image(&picture.to_rgb8())
+            .context("海报编码失败")?;
+        db.store_poster(key, &jpeg)?;
+        picture
     };
-    let image = data.or_else(|| {
-        let picture = download(url, station_image)?;
-        save(&dir, &path, &picture);
-        Some(picture)
-    })?;
     let mut pixels = image.into_rgba8();
     for px in pixels.pixels_mut() {
         px.0.swap(0, 2)
     }
-    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+    Ok(Some(Arc::new(RenderImage::new([image::Frame::new(
+        pixels,
+    )]))))
+}
+
+#[derive(Clone)]
+struct Job {
+    key: String,
+    url: String,
+    station_image: bool,
+}
+impl From<&Meta> for Job {
+    fn from(m: &Meta) -> Self {
+        Self {
+            key: m.poster_key.clone(),
+            url: m.poster.clone(),
+            station_image: m.station_image,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Covers {
     textures: HashMap<String, (Arc<RenderImage>, Instant)>,
-    pending: VecDeque<(String, String, bool)>,
+    pending: VecDeque<Job>,
+    backlog: VecDeque<Job>,
     loading: HashSet<String>,
+    wanted: HashSet<String>,
+    pub stored: HashSet<String>,
+    targets: HashSet<String>,
+    pub saved: usize,
     errors: HashMap<String, Instant>,
 }
 impl Covers {
-    pub fn get(&mut self, m: &Meta, cx: &mut Context<Desk>) -> Option<Arc<RenderImage>> {
+    pub fn total(&self) -> usize {
+        self.targets.len()
+    }
+    pub fn archiving(&self) -> bool {
+        !self.backlog.is_empty()
+            || self
+                .loading
+                .iter()
+                .any(|k| self.targets.contains(k) && !self.stored.contains(k))
+    }
+    fn cooling(&self, key: &str) -> bool {
+        self.errors
+            .get(key)
+            .is_some_and(|t| t.elapsed().as_secs() < 900)
+    }
+
+    // Backfill even the rows never scrolled into view. Foreground requests
+    // jump ahead of archival work; neither queue bypasses the three-job limit.
+    pub fn prefetch<'a>(
+        &mut self,
+        db: &Archive,
+        sources: impl Iterator<Item = &'a Meta>,
+        cx: &mut Context<Desk>,
+    ) {
+        self.backlog.clear();
+        self.targets.clear();
+        self.saved = 0;
+        for m in sources {
+            let key = &m.poster_key;
+            if key.is_empty() || !self.targets.insert(key.clone()) {
+                continue;
+            }
+            if self.stored.contains(key) {
+                self.saved += 1;
+            } else if !self.loading.contains(key) && !self.cooling(key) {
+                self.backlog.push_back(Job::from(m));
+            }
+        }
+        self.pump(db, cx)
+    }
+
+    pub fn get(
+        &mut self,
+        db: &Archive,
+        m: &Meta,
+        cx: &mut Context<Desk>,
+    ) -> Option<Arc<RenderImage>> {
         let key = &m.poster_key;
         if key.is_empty() {
             return None;
@@ -256,59 +283,92 @@ impl Covers {
             *time = Instant::now();
             return Some(texture.clone());
         }
-        if self
-            .errors
-            .get(key)
-            .is_some_and(|t| t.elapsed().as_secs() < 900)
-            || self.loading.contains(key)
-        {
+        if self.cooling(key) {
             return None;
         }
-        if !self.pending.iter().any(|(k, _, _)| k == key) {
-            if self.pending.len() >= 40 {
-                self.pending.pop_front();
+        if self.wanted.insert(key.clone()) && !self.loading.contains(key) {
+            if self.pending.len() >= 64
+                && let Some(old) = self.pending.pop_front()
+            {
+                self.wanted.remove(&old.key);
             }
-            self.pending
-                .push_back((key.clone(), m.poster.clone(), m.station_image));
+            self.pending.push_back(Job::from(m));
         }
-        self.pump(cx);
+        self.pump(db, cx);
         None
     }
     pub fn reset_queue(&mut self) {
-        self.pending.clear()
+        self.pending.clear();
+        self.wanted.clear();
     }
-    fn pump(&mut self, cx: &mut Context<Desk>) {
+    fn pump(&mut self, db: &Archive, cx: &mut Context<Desk>) {
         while self.loading.len() < 3 {
-            let Some((key, url, station_image)) = self.pending.pop_front() else {
+            let job = if let Some(job) = self.pending.pop_front() {
+                job
+            } else if let Some(job) = self.backlog.pop_front() {
+                if self.stored.contains(&job.key) || self.cooling(&job.key) {
+                    continue;
+                }
+                job
+            } else {
                 break;
             };
-            self.loading.insert(key.clone());
-            let id = key.clone();
-            crate::app::background(
-                cx,
-                move || read(&id, &url, station_image),
-                move |app, result, cx| {
-                    let cache = &mut app.covers;
-                    cache.loading.remove(&key);
-                    if let Some(texture) = result {
-                        if cache.textures.len() >= MAX_TEXTURES
-                            && let Some(old) = cache
-                                .textures
-                                .iter()
-                                .min_by_key(|(_, (_, t))| *t)
-                                .map(|(k, _)| k.clone())
-                            && let Some((image, _)) = cache.textures.remove(&old)
-                        {
-                            cx.drop_image(image, None)
+            let key = job.key.clone();
+            if !self.loading.insert(key.clone()) {
+                continue;
+            }
+            let db = db.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { read(&db, &job.key, &job.url, job.station_image) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |app, cx| {
+                    let visible = app.covers.wanted.remove(&key);
+                    app.covers.loading.remove(&key);
+                    match result {
+                        Ok(Some(texture)) => {
+                            if app.covers.stored.insert(key.clone())
+                                && app.covers.targets.contains(&key)
+                            {
+                                app.covers.saved += 1;
+                                if app.covers.saved.is_multiple_of(4) {
+                                    cx.notify()
+                                }
+                            }
+                            if visible {
+                                let cache = &mut app.covers;
+                                if cache.textures.len() >= MAX_TEXTURES
+                                    && let Some(old) = cache
+                                        .textures
+                                        .iter()
+                                        .min_by_key(|(_, (_, t))| *t)
+                                        .map(|(k, _)| k.clone())
+                                    && let Some((image, _)) = cache.textures.remove(&old)
+                                {
+                                    cx.drop_image(image, None)
+                                }
+                                cache.textures.insert(key, (texture, Instant::now()));
+                            }
                         }
-                        cache.textures.insert(key, (texture, Instant::now()));
-                    } else {
-                        cache.errors.retain(|_, t| t.elapsed().as_secs() < 900);
-                        cache.errors.insert(key, Instant::now());
+                        other => {
+                            app.covers.errors.retain(|_, t| t.elapsed().as_secs() < 900);
+                            app.covers.errors.insert(key, Instant::now());
+                            if other.is_err() {
+                                app.flash("无法存取本地海报，请检查可用空间和文件权限", true);
+                                cx.notify()
+                            }
+                        }
                     }
-                    cache.pump(cx);
-                },
-            )
+                    if let Some(store) = &app.archive {
+                        app.covers.pump(store, cx)
+                    }
+                    if visible || app.covers.loading.is_empty() {
+                        cx.notify()
+                    }
+                });
+            })
+            .detach()
         }
     }
 }

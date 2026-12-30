@@ -294,7 +294,7 @@ pub fn load(feed: &Feed) -> Result<Vec<Item>> {
     parse(text, feed)
 }
 
-fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
+pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
     let doc = Document::parse(text.trim_start_matches('\u{feff}').trim())
         .map_err(|_| anyhow!("无法解析订阅，请确认使用 RSS 地址而非网页地址"))?;
     let root = doc.root_element().tag_name().name();
@@ -420,7 +420,7 @@ fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
             Sha256::digest(format!(
                 "{}\0{}\0{uid}",
                 base.host_str().unwrap_or(""),
-                feed.label
+                feed.scope()
             ))
         );
         if !seen.insert(id.clone()) {
@@ -560,9 +560,19 @@ fn live_subscription() {
         *counts.entry(item.kind.as_str()).or_insert(0) += 1;
     }
     let covers: Vec<_> = items.iter().filter(|i| !i.meta.poster.is_empty()).collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = crate::archive::Archive::at(&tmp.path().join("test.sqlite3")).unwrap();
     let mut images = 0;
     for i in covers.iter().take(6) {
-        if crate::covers::read(&i.meta.poster_key, &i.meta.poster, i.meta.station_image).is_some() {
+        if crate::covers::read(
+            &db,
+            &i.meta.poster_key,
+            &i.meta.poster,
+            i.meta.station_image,
+        )
+        .unwrap()
+        .is_some()
+        {
             images += 1
         }
     }

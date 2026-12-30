@@ -1,6 +1,6 @@
 [package]
 name = "tideport"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Native macOS RSS browser and qBittorrent remote built with Rust and GPUI"
 license = "MIT"
@@ -9,6 +9,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+ring = "0.17"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 gpui-component-assets = "=0.5.1"
@@ -29,6 +31,7 @@ html5ever = "0.27"
 markup5ever_rcdom = "0.3"
 
 [dev-dependencies]
+tempfile = "3"
 tiny_http = "0.12"
 
 [profile.dev]

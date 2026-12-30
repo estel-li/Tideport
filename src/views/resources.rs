@@ -623,6 +623,19 @@ impl Desk {
                     i.kind == "18+" && !matches!(&self.page,Page::Site(site) if *site!=i.source)
                 }),
             };
+        let fresh = if self.fresh.is_empty() {
+            0
+        } else {
+            self.visible
+                .iter()
+                .filter(|i| self.fresh.contains(&i.id))
+                .count()
+        };
+        let count = if self.demo() {
+            format!("{} 条资源", self.visible.len())
+        } else {
+            format!("本地 {} 条", self.visible.len())
+        };
         let mut footer = row()
             .px(px(17.))
             .h(px(38.))
@@ -630,7 +643,10 @@ impl Desk {
             .border_t_1()
             .border_color(rgb(LINE))
             .gap(px(7.))
-            .child(label(format!("{} 条资源", self.visible.len()), 12., SUB).flex_none())
+            .child(label(count, 12., SUB).flex_none())
+            .when(fresh > 0, |s| {
+                s.child(label(format!("新增 {fresh}"), 12., BLUE).flex_none())
+            })
             .when(separated, |s| {
                 s.child(label("·  18+ 单列", 11., MUTED).truncate())
             })
@@ -652,7 +668,9 @@ impl Desk {
             });
         if let Some((n, f)) = chosen {
             let state = self.schedule.state(&f.label);
-            let status = if self.schedule.active() {
+            let status = if self.restoring {
+                "读取本地归档…".into()
+            } else if self.schedule.active() {
                 "正在同步…".into()
             } else if let Some(s) = state {
                 let last = s.last.map(clock).unwrap_or_default();
@@ -705,6 +723,8 @@ impl Desk {
                         "还没有收藏",
                         "点击资源详情右上角的书签，稍后可以回到这里查看。",
                     )
+                } else if self.restoring {
+                    ("正在读取本地归档…", "请稍候。")
                 } else if self.schedule.active() {
                     ("正在同步订阅…", "请稍候。")
                 } else {

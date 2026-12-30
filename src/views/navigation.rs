@@ -212,6 +212,55 @@ impl Desk {
                 .px(px(14.))
                 .pb(px(16.))
                 .gap(px(11.))
+                .when(!self.demo() && self.covers.total() > 0, |v| {
+                    let covers = &self.covers;
+                    let color = if covers.saved == covers.total() {
+                        GREEN
+                    } else if covers.archiving() {
+                        BLUE
+                    } else {
+                        MUTED
+                    };
+                    v.child(
+                        col()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .gap(px(7.))
+                            .flex_none()
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(ic("icons/gallery-vertical-end.svg", 14., SUB))
+                                    .child(label(
+                                        if covers.archiving() {
+                                            "保存海报"
+                                        } else {
+                                            "本地海报"
+                                        },
+                                        12.,
+                                        SUB,
+                                    ))
+                                    .child(gap())
+                                    .child(label(
+                                        format!("{}/{}", covers.saved, covers.total()),
+                                        11.,
+                                        SUB,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h(px(3.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(rgb(0xdfe5ee))
+                                    .child(
+                                        div().h_full().rounded_full().bg(rgb(color)).w(relative(
+                                            covers.saved as f32 / covers.total() as f32,
+                                        )),
+                                    ),
+                            ),
+                    )
+                })
                 .child(
                     col()
                         .id("qb-panel")
@@ -275,7 +324,7 @@ impl Desk {
         let busy = if tasks {
             self.polling
         } else {
-            self.schedule.active()
+            self.restoring || self.schedule.active()
         };
         row()
             .h(px(70.))

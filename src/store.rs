@@ -5,6 +5,7 @@ use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 const SERVICE: &str = "app.tideport.desktop";
@@ -18,6 +19,38 @@ pub struct Feed {
     pub minutes: u16,
     #[serde(default)]
     pub no_art: bool,
+    #[serde(skip)]
+    pub namespace: String,
+}
+
+impl Feed {
+    pub fn archive_id(&self) -> String {
+        // M-Team rotates the signature and timestamp independently of the
+        // account and filter settings. Never drop identity fields for other sites.
+        let raw = self.url.trim();
+        if let Ok(mut url) = url::Url::parse(raw)
+            && url.origin().ascii_serialization() == "https://rss.m-team.cc"
+            && url.path() == "/api/rss/fetch"
+            && url.query_pairs().any(|(k, v)| k == "uid" && !v.is_empty())
+        {
+            let mut params: Vec<_> = url
+                .query_pairs()
+                .into_owned()
+                .filter(|(k, _)| !matches!(k.as_str(), "t" | "sign"))
+                .collect();
+            params.sort();
+            url.query_pairs_mut().clear().extend_pairs(params);
+            return format!("{:x}", Sha256::digest(url.as_str().as_bytes()));
+        }
+        format!("{:x}", Sha256::digest(raw.as_bytes()))
+    }
+    pub fn scope(&self) -> &str {
+        if self.namespace.is_empty() {
+            &self.label
+        } else {
+            &self.namespace
+        }
+    }
 }
 
 fn default_minutes() -> u16 {
@@ -31,6 +64,7 @@ impl Default for Feed {
             url: String::new(),
             minutes: default_minutes(),
             no_art: false,
+            namespace: String::new(),
         }
     }
 }

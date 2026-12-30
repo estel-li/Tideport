@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 mod covers;
 mod display;
 mod feed;
