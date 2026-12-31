@@ -5,14 +5,21 @@
 
 mod app;
 mod archive;
+mod backup;
 mod covers;
+mod desktop;
+mod discovery;
 mod display;
 mod feed;
 mod icons;
 #[cfg(test)]
 mod integration;
+mod media;
 mod metadata;
+mod nas;
+mod preferences;
 mod qb;
+mod rules;
 mod schedule;
 mod secrets;
 mod store;
@@ -31,6 +38,12 @@ actions!(
         Subscribe,
         Settings,
         ToggleFavorite,
+        GlobalSearch,
+        Preview,
+        LeftImage,
+        RightImage,
+        LockPrivate,
+        Preferences,
         Close,
         Cancel,
         Next,
@@ -49,6 +62,12 @@ fn main() {
             KeyBinding::new("secondary-k", Find, None),
             KeyBinding::new("secondary-f", Find, None),
             KeyBinding::new("secondary-r", Refresh, None),
+            KeyBinding::new("secondary-p", GlobalSearch, None),
+            KeyBinding::new("secondary-shift-l", LockPrivate, None),
+            KeyBinding::new("secondary-shift-,", Preferences, None),
+            KeyBinding::new("space", Preview, Some("Workspace && !Input")),
+            KeyBinding::new("left", LeftImage, Some("Workspace && !Input")),
+            KeyBinding::new("right", RightImage, Some("Workspace && !Input")),
             KeyBinding::new("secondary-d", ToggleFavorite, Some("Workspace")),
             KeyBinding::new("secondary-n", Subscribe, None),
             KeyBinding::new("secondary-,", Settings, None),
@@ -56,7 +75,7 @@ fn main() {
             KeyBinding::new("down", Next, Some("Workspace")),
             KeyBinding::new("up", Previous, Some("Workspace")),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit()
@@ -68,7 +87,9 @@ fn main() {
             Menu {
                 name: "汐港".into(),
                 items: vec![
+                    MenuItem::action("偏好设置…", Preferences),
                     MenuItem::action("下载器设置…", Settings),
+                    MenuItem::action("隐私模式", LockPrivate),
                     MenuItem::separator(),
                     MenuItem::action("退出汐港", Quit),
                 ],
@@ -77,7 +98,9 @@ fn main() {
                 name: "资源".into(),
                 items: vec![
                     MenuItem::action("添加订阅…", Subscribe),
-                    MenuItem::action("搜索", Find),
+                    MenuItem::action("全局搜索", GlobalSearch),
+                    MenuItem::action("当前页搜索", Find),
+                    MenuItem::action("速览", Preview),
                     MenuItem::action("收藏或取消收藏", ToggleFavorite),
                     MenuItem::action("刷新", Refresh),
                     MenuItem::separator(),
@@ -105,6 +128,20 @@ fn main() {
             },
             |w, cx| {
                 let view = cx.new(|cx| app::Desk::new(w, cx));
+                let quitting = view.downgrade();
+                cx.on_action(move |_: &Quit, cx| {
+                    if !quitting
+                        .upgrade()
+                        .is_some_and(|v| v.read(cx).desktop.restoring_backup)
+                    {
+                        cx.quit();
+                    }
+                });
+                let weak = view.downgrade();
+                w.on_window_should_close(cx, move |w, cx| {
+                    weak.update(cx, |app, cx| app.should_close(w, cx))
+                        .unwrap_or(true)
+                });
                 let root = cx.new(|cx| Root::new(view.clone(), w, cx));
                 view.read(cx).focus.focus(w);
                 root

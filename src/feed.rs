@@ -39,12 +39,32 @@ pub struct Item {
     pub meta: std::sync::Arc<crate::metadata::Meta>,
     pub seeds: Option<u64>,
     pub hash: Option<String>,
+    // Keep the serialization (and archive fingerprint) of older entries unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<Promotion>,
     // A download link may embed a personal passkey.
     #[serde(skip)]
     pub url: Option<String>,
 }
 
 impl Item {
+    pub fn is_free(&self) -> bool {
+        self.promotion.is_some_and(|p| p.free && p.active())
+    }
+
+    pub fn free_label(&self) -> Option<String> {
+        let p = self.promotion.filter(|p| p.active())?;
+        let text = match (p.double, p.free, p.limited || p.until.is_some()) {
+            (true, true, true) => "限时 2X Free",
+            (true, true, false) => "2X Free",
+            (true, false, _) => "2X 上传",
+            (false, true, true) => "限时 Free",
+            (false, true, false) => "Free",
+            _ => return None,
+        };
+        Some(text.into())
+    }
+
     // Older archives and offline favorites retain the publisher's category
     // in release, or the source label when there was no category.
     pub fn normalize_kind(&mut self) {
@@ -72,8 +92,100 @@ impl Item {
         })
     }
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Promotion {
+    pub free: bool,
+    pub double: bool,
+    pub limited: bool,
+    pub until: Option<i64>,
+}
+
+impl Promotion {
+    pub fn active(self) -> bool {
+        self.until.is_none_or(|t| t > Utc::now().timestamp())
+    }
+
+    fn marker(&mut self, value: &str) {
+        if value.len() > 64 {
+            return;
+        }
+        match value
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_'], "")
+            .as_str()
+        {
+            "free" | "freeleech" | "免费" | "免費" => self.free = true,
+            "2x" | "2×" | "双倍上传" | "雙倍上傳" => self.double = true,
+            "2xfree" | "2xfreeleech" | "free2x" | "2x免费" | "2x免費" => {
+                self.double = true;
+                self.free = true;
+            }
+            "limitedfree" | "限时free" | "限時free" | "限时免费" | "限時免費" => {
+                self.limited = true;
+                self.free = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+// Only interpret explicit publisher fields or stand-alone tags. A movie
+// called "Free Guy" and a 2X upload multiplier do not indicate free downloads.
+fn promotion(node: Node<'_, '_>, title: &str) -> Option<Promotion> {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\[【]([^\]】]{1,32})[\]】]").unwrap());
+    let mut p = Promotion::default();
+    for tag in TAG.captures_iter(title) {
+        p.marker(&tag[1]);
+    }
+    let mut download = None;
+    let mut upload = None;
+    for n in node.children().filter(Node::is_element) {
+        let tag = n.tag_name().name();
+        let (key, value) = if tag.eq_ignore_ascii_case("attr") {
+            (
+                n.attribute("name").unwrap_or_default(),
+                n.attribute("value"),
+            )
+        } else {
+            (tag, n.text().or_else(|| n.attribute("term")))
+        };
+        let Some(value) = value.map(str::trim) else {
+            continue;
+        };
+        match key.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
+            "category" | "promotion" | "discount" | "salestatus" => p.marker(value),
+            "downloadvolumefactor" => download = value.parse::<f64>().ok().map(|v| v == 0.),
+            "uploadvolumefactor" => upload = value.parse::<f64>().ok().map(|v| v == 2.),
+            "free" | "freeleech" => match value.to_ascii_lowercase().as_str() {
+                "1" | "yes" | "true" => p.free = true,
+                "0" | "no" | "false" => download = Some(false),
+                _ => p.marker(value),
+            },
+            "freeuntil" | "freeleechuntil" | "promotionend" | "discountendtime" => {
+                p.until = DateTime::parse_from_rfc3339(value)
+                    .or_else(|_| DateTime::parse_from_rfc2822(value))
+                    .ok()
+                    .map(|v| v.timestamp())
+                    .or_else(|| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|t| *t > 0)
+                            .map(|t| if t > 10_000_000_000 { t / 1000 } else { t })
+                    });
+            }
+            _ => {}
+        }
+    }
+    p.free = download.unwrap_or(p.free);
+    p.double = upload.unwrap_or(p.double);
+    (p.free || p.double).then_some(p)
+}
 pub fn samples() -> Vec<Item> {
-    [
+    let mut items: Vec<Item> = [
         (
             "深蓝之境",
             "Into the Blue · 2025 · 2160p UHD BluRay · HDR10 · HEVC",
@@ -161,7 +273,55 @@ pub fn samples() -> Vec<Item> {
         seeds: Some(seeds),
         ..Default::default()
     })
-    .collect()
+    .collect();
+    for (idx, item) in items.iter_mut().enumerate() {
+        if idx == 2 {
+            item.release = "Tokyo After Hours · S01E03 · 1080p WEB-DL · H.264".into();
+        }
+        let m = std::sync::Arc::make_mut(&mut item.meta);
+        m.original.clone_from(&item.release);
+        m.name = item.release.split(" · ").next().unwrap_or_default().into();
+        if let Some(mark) = item.release.split(" · ").nth(1) {
+            if mark.starts_with('S') {
+                m.season = mark.into();
+            } else if mark.parse::<u16>().is_ok() {
+                m.year = mark.into();
+            }
+        }
+        if idx == 1 || idx == 6 {
+            m.douban = if idx == 1 { "8.6" } else { "8.1" }.into();
+        }
+        if idx == 3 || idx == 6 {
+            item.promotion = Some(Promotion {
+                free: true,
+                double: idx == 6,
+                ..Default::default()
+            });
+        }
+    }
+    // Preserve the original nine demo IDs and covers when adding sample editions.
+    for (n, (idx, spec, gb)) in [
+        (1, "The Last Orbit · 2026 · 1080p BluRay · H.264", 98),
+        (1, "The Last Orbit · 2026 · 2160p REMUX · HDR10", 652),
+        (2, "Tokyo After Hours · S01E01 · 1080p WEB-DL · H.264", 163),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut edition = items[idx].clone();
+        edition.id = format!("demo-alt-{n}");
+        edition.release = spec.into();
+        edition.time -= 86400;
+        edition.size = gb * 1073741824 / 10;
+        edition.seeds = Some(35 + n as u64);
+        let meta = std::sync::Arc::make_mut(&mut edition.meta);
+        meta.original = spec.into();
+        if idx == 2 {
+            meta.season = "S01E01".into();
+        }
+        items.push(edition);
+    }
+    items
 }
 
 fn adult_category(category: &str) -> bool {
@@ -532,6 +692,7 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
             art: 0,
             seeds,
             hash,
+            promotion: promotion(node, title),
             url,
         });
     }
@@ -549,6 +710,39 @@ mod tests {
             label: "馒头".into(),
             url: "https://example.org/rss?key=PRIVATE".into(),
             ..Default::default()
+        }
+    }
+    #[test]
+    fn promotions_require_explicit_evidence_and_respect_expiration() {
+        let xml = r#"<rss xmlns:t="urn:torznab"><channel>
+            <item><title>Free Guy</title><description>Free 2X!</description></item>
+            <item><title>Free Solo</title><t:attr name="uploadvolumefactor" value="2"/></item>
+            <item><title>Sea</title><t:attr name="downloadvolumefactor" value="0.0"/>
+                <t:attr name="uploadvolumefactor" value="2.0"/></item>
+            <item><title>【限时免费】Lake</title></item>
+            <item><title>[Free] Sky</title><free_until>2000-01-01T00:00:00Z</free_until></item>
+            <item><title>[2X Free] Hill</title><t:attr name="downloadvolumefactor" value="0.5"/></item>
+            <item><title>River</title><discount>FREE</discount><promotionEnd>2999-01-01T00:00:00Z</promotionEnd></item>
+            <item><title>Cloud</title><freeleech>true</freeleech></item>
+        </channel></rss>"#;
+        let items = parse(xml, &source()).unwrap();
+        assert!(
+            !serde_json::to_string(&items[0])
+                .unwrap()
+                .contains("promotion")
+        );
+        for (item, expected) in items.iter().zip([
+            None,
+            Some("2X 上传"),
+            Some("2X Free"),
+            Some("限时 Free"),
+            None,
+            Some("2X 上传"),
+            Some("限时 Free"),
+            Some("Free"),
+        ]) {
+            assert_eq!(item.free_label().as_deref(), expected);
+            assert_eq!(item.is_free(), expected.is_some_and(|s| s.contains("Free")));
         }
     }
     #[test]

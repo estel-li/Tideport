@@ -4,7 +4,7 @@ use crate::{
     qb::{Qb, Task as Download, TaskFilter},
     store::{Endpoint, Favorite, Feed, Library, Settings},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::Result;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
 use std::{
@@ -16,14 +16,36 @@ use std::{
 
 #[derive(Clone, PartialEq)]
 pub enum Page {
+    Home,
+    Today,
+    Free,
+    History,
+    Library,
+    Versions(String),
+    Preferences,
+    Basket,
+    Rules,
     All,
     Stars,
     Site(String),
     Tasks,
 }
 impl Page {
+    pub fn resources(&self) -> bool {
+        matches!(
+            self,
+            Self::All
+                | Self::Today
+                | Self::Free
+                | Self::History
+                | Self::Library
+                | Self::Versions(_)
+                | Self::Site(_)
+                | Self::Stars
+        )
+    }
     pub fn search_hint(&self) -> &'static str {
-        if *self == Self::Tasks {
+        if matches!(self, Self::Tasks | Self::Basket) {
             "搜索任务、分类或目录"
         } else if *self == Self::Stars {
             "搜索收藏、站点或格式"
@@ -70,9 +92,16 @@ impl ResourceOrder {
 }
 #[derive(Clone)]
 pub enum Form {
+    Rule(Option<usize>),
+    Palette,
+    Media,
+    Password,
+    Backup(bool),
     Adult,
     Feed(Option<usize>),
     Qb,
+    NewQb,
+    Batch(Vec<crate::nas::Source>),
     Send(Box<Item>),
     Local(PathBuf),
     Forget(Option<usize>),
@@ -97,6 +126,12 @@ impl AdultAccess {
 
 pub struct Desk {
     pub focus: FocusHandle,
+    pub rules: crate::rules::RuleState,
+    pub nas: crate::nas::Nas,
+    pub catalog: crate::discovery::Catalog,
+    pub timeline: crate::discovery::Timeline,
+    pub media: crate::media::Media,
+    pub desktop: crate::preferences::Desktop,
     pub covers: crate::covers::Covers,
     pub archive: Option<Archive>,
     pub restoring: bool,
@@ -116,8 +151,8 @@ pub struct Desk {
     pub scroll: UniformListScrollHandle,
     pub modal: Option<Form>,
     pub fields: Vec<Entity<InputState>>,
-    suggested_path: String,
-    form_listeners: Vec<Subscription>,
+    pub(crate) suggested_path: String,
+    pub(crate) form_listeners: Vec<Subscription>,
     pub busy: bool,
     pub restore_focus: bool,
     pub notice: Option<(String, bool)>,
@@ -134,7 +169,7 @@ pub struct Desk {
     pub task_filter: TaskFilter,
     pub active_task: String,
     pub status: Option<String>,
-    locked: bool,
+    pub(crate) locked: bool,
     sent_notice: Instant,
     generation: u64,
 }
@@ -160,8 +195,12 @@ impl Desk {
         let search = cx.new(|cx| InputState::new(w, cx).placeholder(Page::All.search_hint()));
         cx.subscribe(&search, |app: &mut Self, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
-                app.reset_view(cx);
-                cx.notify();
+                let text = app.search.read(cx).value();
+                if text.as_ref() != app.desktop.last_search {
+                    app.desktop.last_search = text.to_string();
+                    app.reset_view(cx);
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -179,12 +218,18 @@ impl Desk {
             });
         let mut app = Self {
             focus: cx.focus_handle(),
+            rules: crate::rules::RuleState::load(),
+            nas: Default::default(),
+            catalog: Default::default(),
+            timeline: Default::default(),
+            desktop: Default::default(),
+            media: Default::default(),
             covers: Default::default(),
             archive: None,
             restoring: true,
             enlarged: None,
             search,
-            page: Page::All,
+            page: Page::Home,
             settings: settings.unwrap_or_default(),
             library: library.unwrap_or_default(),
             items: vec![],
@@ -222,8 +267,9 @@ impl Desk {
         };
         if app.demo() {
             app.items = feed::samples().into_iter().map(Arc::new).collect();
-            app.rebuild(cx)
+            app.reindex(cx);
         }
+        app.init_desktop(w, cx);
         app.restore_archive(cx);
         app.poll(true, cx);
         cx.spawn(async move |this, cx| {
@@ -236,6 +282,10 @@ impl Desk {
                         {
                             app.notice = None;
                             cx.notify()
+                        }
+                        if !app.busy && !app.restoring && app.catalog.stale() {
+                            app.reindex(cx);
+                            cx.notify();
                         }
                         if !app.demo() && !app.busy {
                             app.sync(true, cx)
@@ -283,8 +333,8 @@ impl Desk {
                             app.restore_feed(&f.label, snapshot);
                         }
                         app.settings.feeds = feeds;
+                        app.reindex(cx);
                         if !app.demo() {
-                            app.rebuild(cx);
                             app.sync(false, cx);
                         }
                         app.queue_posters(cx);
@@ -298,6 +348,7 @@ impl Desk {
         if let Some(last) = snapshot.last {
             self.schedule.restore(source, last);
         }
+        self.timeline.dates.extend(snapshot.dates);
         self.append_items(snapshot.items);
     }
     fn append_items(&mut self, items: Vec<Item>) {
@@ -364,11 +415,20 @@ impl Desk {
         cx.notify()
     }
     pub fn rebuild(&mut self, cx: &App) {
+        if !self.page.resources() {
+            self.selected.clear();
+            self.visible.clear();
+            self.covers.clear_gallery();
+            return;
+        }
         let query = self.search.read(cx).value().to_lowercase();
         let matches = |i: &Item| {
             if let Page::Site(label) = &self.page
                 && &i.source != label
             {
+                return false;
+            }
+            if !self.matches_section(i) {
                 return false;
             }
             if self.page == Page::Stars && !self.library.stars.contains_key(&i.id) {
@@ -395,10 +455,10 @@ impl Desk {
             .to_lowercase();
             query.split_whitespace().all(|term| haystack.contains(term))
         };
-        self.visible = self.items.iter().filter(|i| matches(i)).cloned().collect();
+        let mut visible: Vec<_> = self.items.iter().filter(|i| matches(i)).cloned().collect();
         if self.page == Page::Stars {
             let live: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
-            self.visible.extend(
+            visible.extend(
                 self.library
                     .favorites(self.demo())
                     .filter(|i| !live.contains(i.id.as_str()))
@@ -406,9 +466,11 @@ impl Desk {
                     .cloned(),
             );
         }
+        self.visible = visible;
         let order = self.resource_order();
         self.visible
             .sort_by_key(|i| std::cmp::Reverse(order.key(i, &self.library)));
+        self.arrange_section();
         if !self.visible.iter().any(|i| i.id == self.selected) {
             self.covers.clear_gallery();
             self.selected = self
@@ -441,10 +503,16 @@ impl Desk {
         cx.notify();
     }
     pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        self.desktop.preview = None;
         self.page = page;
+        self.timeline.tab = 0;
         self.filter = None;
         self.only_4k = false;
         self.task_filter = TaskFilter::All;
+        if self.page == Page::Home {
+            self.recommend();
+        }
+        self.desktop.last_search.clear();
         let hint = self.page.search_hint();
         self.search.update(cx, |input, cx| {
             input.set_placeholder(hint, w, cx);
@@ -461,12 +529,31 @@ impl Desk {
         cx.notify()
     }
     pub fn toggle_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.page == Page::Tasks || self.modal.is_some() || self.enlarged.is_some() {
+        if self.page == Page::Tasks
+            || self.modal.is_some()
+            || self.enlarged.is_some()
+            || self.desktop.shield
+        {
             return;
         }
-        let Some(index) = self.visible.iter().position(|item| item.id == id) else {
+        let source = if self.page == Page::Home {
+            &self.items
+        } else {
+            &self.visible
+        };
+        let current = source.iter().enumerate().find(|(_, item)| item.id == id);
+        let detached = self
+            .library
+            .stars
+            .get(id)
+            .filter(|_| self.page == Page::Home)
+            .map(|f| (0, &f.item));
+        let Some((index, item)) = current.or(detached) else {
             return;
         };
+        if item.kind == ADULT && (self.page == Page::Home || self.adult != AdultAccess::Unlocked) {
+            return;
+        }
         if self.locked {
             self.flash("无法写入，请先恢复配置读取权限", true);
             cx.notify();
@@ -475,8 +562,7 @@ impl Desk {
         let mut lib = self.library.clone();
         let removed = lib.stars.remove(id);
         if removed.is_none() {
-            let favorite =
-                Favorite::new(&self.visible[index], chrono::Utc::now().timestamp_millis());
+            let favorite = Favorite::new(item, chrono::Utc::now().timestamp_millis());
             lib.stars.insert(id.into(), favorite);
         }
         if lib.save().is_err() {
@@ -485,6 +571,7 @@ impl Desk {
             return;
         }
         self.library = lib;
+        self.recommend();
         // Dropping the previous timer cancels it, so it cannot dismiss a later undo.
         self.removed_favorite = removed.map(|favorite| {
             let timer = cx.spawn(async move |this, cx| {
@@ -519,6 +606,7 @@ impl Desk {
         lib.stars.insert(id, favorite);
         if lib.save().is_ok() {
             self.library = lib;
+            self.recommend();
             self.removed_favorite = None;
             self.rebuild(cx);
         } else {
@@ -527,11 +615,13 @@ impl Desk {
         cx.notify();
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.enlarged.is_some() || self.modal.is_some() || self.busy {
+        if self.desktop.shield || self.enlarged.is_some() || self.modal.is_some() || self.busy {
             return;
         }
         if self.page == Page::Tasks {
             self.poll(true, cx)
+        } else if self.page == Page::Library && !self.settings.media.is_empty() {
+            self.refresh_media(cx)
         } else if self.archive.is_none() {
             self.flash("正在重新读取本地归档", false);
             if !self.restoring {
@@ -635,6 +725,13 @@ impl Desk {
                     self.fresh.remove(&i.id);
                     !replaced.contains(i.id.as_str())
                 });
+                for item in &delta.changed {
+                    self.timeline
+                        .dates
+                        .entry(item.id.clone())
+                        .or_insert((now, now))
+                        .1 = now;
+                }
                 if previous {
                     self.fresh.extend(delta.inserted);
                 }
@@ -646,7 +743,7 @@ impl Desk {
                 {
                     self.notice = None;
                 }
-                self.rebuild(cx);
+                self.reindex(cx);
                 self.queue_posters(cx);
             }
             Err(e) => self.flash(format!("{source} · {e}，已保留本地记录"), true),
@@ -703,24 +800,21 @@ impl Desk {
         background(
             cx,
             move || match qb {
-                Some(q) => q.tasks().map(|t| (q, t)),
+                Some(q) => q.snapshot().map(|t| (q, t)),
                 None => Qb::connect(&config),
             },
-            move |app, res, _| {
+            move |app, res, cx| {
                 if generation != app.generation {
                     return;
                 }
                 app.polling = false;
                 match res {
-                    Ok((q, t)) => {
-                        app.qb = Some(q);
-                        app.tasks = t;
-                        app.status = None
-                    }
+                    Ok((q, snapshot)) => app.accept_snapshot(q, snapshot, cx),
                     Err(err) => {
                         app.qb = None;
                         app.status = Some(err.to_string());
                         app.tasks.clear();
+                        app.nas.reset_device();
                     }
                 }
             },
@@ -735,57 +829,66 @@ impl Desk {
         background(
             cx,
             move || q.change(&t),
-            |app, res, _| {
+            |app, res, cx| {
                 app.busy = false;
                 match res {
-                    Ok(t) => app.tasks = t,
+                    Ok(t) => app.update_tasks(t, cx),
                     Err(e) => app.flash(e.to_string(), true),
                 }
             },
         );
         cx.notify()
     }
-    fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         self.generation += 1;
         self.polling = false;
         self.busy = true;
         self.error = None;
     }
+    pub(crate) fn reset_downloader(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.polling = false;
+        self.qb = None;
+        self.tasks.clear();
+        self.status = None;
+        self.active_task.clear();
+        self.nas.reset_device();
+        if self.page == Page::Tasks {
+            self.scroll = UniformListScrollHandle::new();
+        }
+        self.poll(true, cx);
+    }
     pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.qb.is_none() {
-            self.open(Form::Qb, w, cx);
+        if self.busy || self.desktop.shield || self.modal.is_some() {
             return;
         }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("选择种子".into()),
         });
         cx.spawn_in(w, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.first()
-            {
-                let _ = this.update_in(cx, |app, w, cx| app.open(Form::Local(path.clone()), w, cx));
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = this.update_in(cx, |app, w, cx| app.dropped_torrents(paths, w, cx));
             }
         })
         .detach();
     }
-    fn path_for(&self, kind: &str, category: &str) -> String {
-        self.settings
-            .qb
-            .as_ref()
-            .and_then(|e| self.library.paths.lookup(e, kind, category))
-            .or_else(|| self.qb.as_ref().map(|q| q.path.as_str()))
-            .unwrap_or_default()
-            .to_owned()
-    }
 
     pub fn open(&mut self, form: Form, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.enlarged.is_some() {
+        if self.busy
+            || self.enlarged.is_some()
+            || self.desktop.shield
+            || self.desktop.preview.is_some()
+        {
             return;
         }
-        if matches!(form, Form::Feed(_) | Form::Adult) && self.archive.is_none() {
+        if matches!(
+            form,
+            Form::Feed(_) | Form::Adult | Form::Backup(_) | Form::Password
+        ) && self.archive.is_none()
+        {
             self.flash(
                 if self.restoring {
                     "正在读取本机归档，请稍后重试"
@@ -805,10 +908,8 @@ impl Desk {
         self.error = None;
         self.restore_focus = false;
         self.form_listeners.clear();
-        let kind = match &form {
-            Form::Send(i) => i.kind.clone(),
-            _ => String::new(),
-        };
+        let kind = form.common_kind();
+        let mixed = form.mixed();
         let mut inputs = vec![];
         let mut field = |placeholder: &'static str, initial: &str, mask: bool| {
             inputs.push(cx.new(|cx| {
@@ -819,6 +920,29 @@ impl Desk {
             }));
         };
         match &form {
+            Form::Rule(idx) => return self.open_rule(*idx, None, w, cx),
+            Form::Palette => field("搜索资源、收藏或下载任务", "", false),
+            Form::Password => {
+                if self.adult != AdultAccess::Setup {
+                    field("当前访问密码", "", true);
+                }
+                field("新密码", "", true);
+                field("确认新密码", "", true);
+            }
+            Form::Media => {
+                field(
+                    "如 https://media.example.org",
+                    &self.settings.media.base,
+                    false,
+                );
+                field("填写 Jellyfin API 密钥", "", true);
+            }
+            Form::Backup(import) => {
+                field("输入备份密码", "", true);
+                if !*import {
+                    field("再次输入备份密码", "", true);
+                }
+            }
             Form::Adult => {
                 if self.adult == AdultAccess::Setup {
                     field("设置本机访问密码", "", true);
@@ -846,21 +970,58 @@ impl Desk {
                     true,
                 );
             }
-            Form::Qb => {
-                let old = self.settings.qb.clone().unwrap_or_default();
+            Form::Qb | Form::NewQb => {
+                let old = self
+                    .settings
+                    .qb
+                    .clone()
+                    .filter(|_| matches!(form, Form::Qb))
+                    .unwrap_or_else(|| Endpoint {
+                        name: if self.settings.qb.is_none() {
+                            "NAS".into()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    });
+                self.nas.kinds = self
+                    .settings
+                    .routes
+                    .iter()
+                    .filter(|(_, name)| **name == old.name)
+                    .map(|(kind, _)| kind.clone())
+                    .collect();
+                field("如 客厅 NAS", &old.name, false);
                 field("http://192.168.1.100:8080", &old.base, false);
                 field("WebUI 用户名", &old.user, false);
                 field("WebUI 密码", "", true);
             }
-            Form::Send(_) | Form::Local(_) => {
-                self.suggested_path = self.path_for(&kind, "");
+            Form::Send(_) | Form::Local(_) | Form::Batch(_) => {
+                self.begin_delivery(&form);
+                self.suggested_path = self.path_for(&kind, "", mixed);
                 field("留空使用默认目录", &self.suggested_path, false);
                 field("可选，例如 Movies", "", false);
                 field("多个标签用英文逗号分隔", "", false);
             }
             Form::Forget(_) => {}
         }
-        if matches!(&form, Form::Adult) {
+        if matches!(form, Form::Palette) {
+            self.form_listeners.push(cx.subscribe_in(
+                &inputs[0],
+                w,
+                |app, _, e: &InputEvent, w, cx| match e {
+                    InputEvent::Change => {
+                        app.desktop.result = 0;
+                        cx.notify()
+                    }
+                    InputEvent::PressEnter { .. } => app.open_result(w, cx),
+                    _ => {}
+                },
+            ));
+        } else if matches!(
+            &form,
+            Form::Adult | Form::Password | Form::Backup(_) | Form::Media
+        ) {
             for (idx, input) in inputs.iter().enumerate() {
                 self.form_listeners.push(cx.subscribe_in(
                     input,
@@ -876,8 +1037,14 @@ impl Desk {
                     },
                 ));
             }
-        } else if matches!(&form, Form::Send(_) | Form::Local(_)) {
+        } else if form.delivery() {
             let path = inputs[0].clone();
+            self.form_listeners
+                .push(cx.subscribe(&path, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
             self.form_listeners.push(cx.subscribe_in(
                 &inputs[1],
                 w,
@@ -885,11 +1052,12 @@ impl Desk {
                     if !matches!(ev, InputEvent::Change) || app.busy {
                         return;
                     }
+                    cx.notify();
                     // Changing the category should not overwrite an edit to the path.
                     if path.read(cx).value().as_ref() != app.suggested_path {
                         return;
                     }
-                    let next = app.path_for(&kind, category.read(cx).value().as_ref());
+                    let next = app.path_for(&kind, category.read(cx).value().as_ref(), mixed);
                     if next != app.suggested_path {
                         app.suggested_path.clone_from(&next);
                         path.update(cx, |input, cx| input.set_value(next, w, cx));
@@ -912,7 +1080,10 @@ impl Desk {
         cx.notify()
     }
     pub fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.enlarged.take().is_some() {
+        if self.desktop.shield {
+            return;
+        }
+        if self.desktop.preview.take().is_some() || self.enlarged.take().is_some() {
             cx.notify();
             return;
         }
@@ -952,6 +1123,7 @@ impl Desk {
             return;
         }
         self.busy = true;
+        let lock = self.desktop.lock_epoch;
         let worker = cx.background_executor().spawn(async move {
             if setup {
                 db.set_adult_password(&password).map(|_| true)
@@ -963,6 +1135,14 @@ impl Desk {
             let result = worker.await;
             let _ = this.update_in(cx, |app, w, cx| {
                 app.busy = false;
+                if app.desktop.lock_epoch != lock {
+                    app.hide();
+                    if setup && result.is_ok() {
+                        app.adult = AdultAccess::Locked;
+                    }
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(true) => {
                         app.adult = AdultAccess::Unlocked;
@@ -983,7 +1163,7 @@ impl Desk {
         })
         .detach();
     }
-    fn save_settings(&mut self, candidate: Settings) -> bool {
+    pub(crate) fn save_settings(&mut self, candidate: Settings) -> bool {
         if let Err(e) = candidate.save() {
             self.error = Some(e.to_string());
             return false;
@@ -1005,6 +1185,11 @@ impl Desk {
         let val = |i: usize| values[i].trim().to_owned();
         let mut settings = self.settings.clone();
         match form {
+            Form::Rule(idx) => self.save_rule(idx, w, cx),
+            Form::Palette => self.open_result(w, cx),
+            Form::Backup(import) => self.backup_dialog(import, &values, w, cx),
+            Form::Password => self.change_password(&values, cx),
+            Form::Media => self.connect_media(&values, cx),
             Form::Adult => self.submit_adult(&values, w, cx),
             Form::Forget(n) => {
                 if let Some(idx) = n {
@@ -1019,17 +1204,14 @@ impl Desk {
                     if self.demo() {
                         self.items = feed::samples().into_iter().map(Arc::new).collect()
                     }
+                    self.reindex(cx);
                     self.navigate(Page::All, w, cx);
                 } else {
-                    settings.qb = None;
+                    settings.forget_active();
                     if !self.save_settings(settings) {
                         return;
                     }
-                    self.generation += 1;
-                    self.polling = false;
-                    self.qb = None;
-                    self.tasks.clear();
-                    self.status = None;
+                    self.reset_downloader(cx);
                 }
                 self.hide();
             }
@@ -1121,6 +1303,7 @@ impl Desk {
                                     app.schedule.forget(&old.label);
                                 }
                                 app.restore_feed(&site, snapshot);
+                                app.reindex(cx);
                                 app.page = Page::Site(site.clone());
                                 app.filter = None;
                                 app.only_4k = false;
@@ -1141,134 +1324,13 @@ impl Desk {
                     },
                 );
             }
-            Form::Qb => {
-                let mut target = Endpoint {
-                    base: val(0),
-                    user: val(1),
-                    pass: values[2].to_string(),
-                };
-                if target.pass.is_empty()
-                    && let Some(old) = &self.settings.qb
-                    && old.base == target.base
-                    && old.user == target.user
-                {
-                    target.pass.clone_from(&old.pass);
-                }
-                settings.qb = Some(target.clone());
-                self.start();
-                background(
-                    cx,
-                    move || Qb::connect(&target),
-                    move |app, res, _| {
-                        app.busy = false;
-                        match res {
-                            Ok((q, t)) => {
-                                if !app.save_settings(settings) {
-                                    return;
-                                }
-                                app.flash(format!("已连接 qBittorrent {}", q.version), false);
-                                app.qb = Some(q);
-                                app.tasks = t;
-                                app.status = None;
-                                app.hide();
-                            }
-                            Err(e) => app.error = Some(e.to_string()),
-                        }
-                    },
-                )
+            Form::Qb | Form::NewQb => {
+                self.configure_device(&values, matches!(form, Form::NewQb), cx)
             }
-            send @ (Form::Send(_) | Form::Local(_)) => {
-                let Some(q) = self.qb.clone() else {
-                    self.error = Some("下载器已断开，请重新连接".into());
-                    return;
-                };
-                let (path, category, tags) = (val(0), val(1), val(2));
-                let (id, kind) = match &send {
-                    Form::Send(i) => (Some(i.id.clone()), i.kind.clone()),
-                    _ => (None, String::new()),
-                };
-                let preference = if path != self.suggested_path.trim() {
-                    self.settings
-                        .qb
-                        .clone()
-                        .map(|endpoint| (endpoint, path.clone(), category.clone()))
-                } else {
-                    None
-                };
-                self.start();
-                background(
-                    cx,
-                    move || {
-                        let expected = if let Form::Send(item) = &send {
-                            item.hash.clone()
-                        } else {
-                            None
-                        };
-                        let data = payload(send)?;
-                        if let Some(expected) = expected {
-                            ensure!(
-                                crate::torrent::hashes(&data)?.contains(&expected),
-                                "下载的种子与订阅中标注的哈希不同，已取消发送"
-                            );
-                        }
-                        q.add(data, path, category, tags)
-                    },
-                    move |app, res, _| {
-                        app.busy = false;
-                        match res {
-                            Ok((tasks, hash, added)) => {
-                                app.tasks = tasks;
-                                app.active_task = hash.clone();
-                                app.hide();
-                                app.flash(
-                                    if added {
-                                        "已在 NAS 确认下载任务"
-                                    } else {
-                                        "任务已存在，已跳过重复提交"
-                                    },
-                                    false,
-                                );
-                                let mut changed = false;
-                                if added && let Some((endpoint, path, category)) = preference {
-                                    app.library
-                                        .paths
-                                        .remember(&endpoint, &kind, &category, &path);
-                                    changed = true;
-                                }
-                                if let Some(key) = id {
-                                    app.library.sent.insert(key, hash);
-                                    changed = true;
-                                }
-                                if changed && app.library.save().is_err() {
-                                    app.flash("任务已确认，但本地记录写入失败", true)
-                                }
-                            }
-                            Err(e) => app.error = Some(e.to_string()),
-                        }
-                    },
-                );
+            Form::Send(_) | Form::Local(_) | Form::Batch(_) => {
+                self.deliver(form, val(0), val(1), val(2), cx);
             }
         }
-    }
-}
-
-fn payload(send: Form) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
-    match send {
-        Form::Send(i) => feed::fetch(&i.url.ok_or_else(|| anyhow!("缺少种子链接"))?, LIMIT),
-        Form::Local(path) => {
-            ensure!(
-                path.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("torrent")),
-                "请选择 .torrent 文件"
-            );
-            ensure!(
-                path.is_file() && path.metadata()?.len() <= LIMIT,
-                "种子文件过大或不可读"
-            );
-            Ok(std::fs::read(path)?)
-        }
-        _ => unreachable!(),
     }
 }
 

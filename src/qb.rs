@@ -5,7 +5,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::Deserialize;
-use std::{thread, time::Duration};
+use std::{collections::BTreeMap, thread, time::Duration};
 use url::Url;
 
 #[derive(Clone, Default, Deserialize)]
@@ -22,6 +22,12 @@ pub struct Task {
     pub state: String,
     pub save_path: String,
     pub category: String,
+    pub tags: String,
+    pub ratio: f64,
+    pub num_seeds: i64,
+    pub num_complete: i64,
+    pub num_leechs: i64,
+    pub last_activity: i64,
     pub added_on: i64,
 }
 
@@ -33,16 +39,18 @@ pub enum TaskFilter {
     Downloading,
     Seeding,
     Paused,
+    Stalled,
     Error,
 }
 
 impl TaskFilter {
-    pub const TABS: [(Self, &'static str); 6] = [
+    pub const TABS: [(Self, &'static str); 7] = [
         (Self::All, "全部"),
         (Self::Running, "运行中"),
         (Self::Downloading, "下载中"),
         (Self::Seeding, "做种中"),
         (Self::Paused, "已暂停"),
+        (Self::Stalled, "停滞"),
         (Self::Error, "异常"),
     ];
     pub fn includes(self, t: &Task) -> bool {
@@ -52,11 +60,31 @@ impl TaskFilter {
             Self::Downloading => !t.stopped() && t.progress < 1. && t.status() != "异常",
             Self::Seeding => t.status() == "做种中",
             Self::Paused => t.stopped(),
+            Self::Stalled => t.stalled(),
             Self::Error => t.status() == "异常",
         }
     }
 }
 impl Task {
+    pub const LONG_IDLE: i64 = 30 * 60;
+    pub fn idle_seconds(&self, now: i64) -> Option<i64> {
+        if !matches!(
+            self.state.as_str(),
+            "stalledDL" | "downloading" | "forcedDL"
+        ) || self.progress >= 1.0
+            || self.dlspeed > 0
+        {
+            return None;
+        }
+        let since = self.last_activity.max(self.added_on);
+        (since > 0 && since <= now).then(|| now - since)
+    }
+    pub fn stalled(&self) -> bool {
+        (self.state == "stalledDL" && self.progress < 1.0 && self.dlspeed == 0)
+            || self
+                .idle_seconds(chrono::Utc::now().timestamp())
+                .is_some_and(|t| t >= Self::LONG_IDLE)
+    }
     pub fn running(&self) -> bool {
         match self.state.as_str() {
             "error" | "missingFiles" | "queuedDL" | "queuedUP" | "unknown" => false,
@@ -95,6 +123,42 @@ impl Task {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ServerState {
+    free_space_on_disk: Option<i64>,
+    pub dl_info_speed: Option<u64>,
+    pub up_info_speed: Option<u64>,
+    #[serde(deserialize_with = "ratio_label")]
+    pub global_ratio: Option<String>,
+}
+
+fn ratio_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s),
+        serde_json::Value::Number(n) => n.as_f64().map(|v| format!("{v:.2}")),
+        _ => None,
+    })
+}
+
+impl ServerState {
+    pub fn free(&self) -> Option<u64> {
+        self.free_space_on_disk?.try_into().ok()
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncData {
+    torrents: Option<BTreeMap<String, Task>>,
+    #[serde(default)]
+    server_state: ServerState,
+}
+
+pub struct Snapshot {
+    pub tasks: Vec<Task>,
+    pub stats: ServerState,
+}
+
 #[derive(Clone)]
 pub struct Qb {
     http: Client,
@@ -117,7 +181,7 @@ fn response(request: RequestBuilder) -> Result<Response> {
 }
 
 impl Qb {
-    pub fn connect(endpoint: &Endpoint) -> Result<(Self, Vec<Task>)> {
+    pub fn connect(endpoint: &Endpoint) -> Result<(Self, Snapshot)> {
         let base = endpoint.base.trim().trim_end_matches('/');
         let url = Url::parse(base).map_err(|_| anyhow!("请输入完整的 WebUI 地址"))?;
         ensure!(
@@ -164,8 +228,8 @@ impl Qb {
             .text()?
             .trim()
             .to_owned();
-        let tasks = qb.tasks()?;
-        Ok((qb, tasks))
+        let snapshot = qb.snapshot()?;
+        Ok((qb, snapshot))
     }
     fn get(&self, method: &str) -> RequestBuilder {
         self.http
@@ -186,6 +250,41 @@ impl Qb {
         .map_err(|_| anyhow!("读取下载列表失败，请重新连接 qB"))?;
         tasks.retain(|t| !t.hash.is_empty());
         Ok(tasks)
+    }
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        // A full sync delivers both live counters and the hash-keyed torrent map.
+        // Keep task control available on proxies exposing only torrents/info.
+        let sync = response(self.get("sync/maindata").query(&[("rid", 0)]))
+            .and_then(|r| Ok(r.json::<SyncData>()?));
+        match sync {
+            Ok(data) => {
+                let Some(torrents) = data.torrents else {
+                    // Some servers omit the map on an empty list. Keep their
+                    // disk counters, but verify the list before adding anything.
+                    return Ok(Snapshot {
+                        tasks: self.tasks()?,
+                        stats: data.server_state,
+                    });
+                };
+                let mut tasks: Vec<_> = torrents
+                    .into_iter()
+                    .filter(|(key, _)| !key.is_empty())
+                    .map(|(hash, mut t)| {
+                        t.hash = hash;
+                        t
+                    })
+                    .collect();
+                tasks.sort_by_key(|t| std::cmp::Reverse(t.added_on));
+                Ok(Snapshot {
+                    tasks,
+                    stats: data.server_state,
+                })
+            }
+            Err(_) => Ok(Snapshot {
+                tasks: self.tasks()?,
+                stats: ServerState::default(),
+            }),
+        }
     }
     pub fn change(&self, task: &Task) -> Result<Vec<Task>> {
         let modern = !self.version.trim_start_matches('v').starts_with("4.");
@@ -271,4 +370,20 @@ fn running_filter_distinguishes_active_work_from_idle_torrents() {
         assert_eq!(TaskFilter::Running.includes(&task), running, "{state}");
         assert!(TaskFilter::All.includes(&task));
     }
+}
+
+#[test]
+fn long_idle_excludes_paused_and_active_tasks() {
+    let mut t = Task {
+        state: "downloading".into(),
+        last_activity: 100,
+        ..Default::default()
+    };
+    assert_eq!(t.idle_seconds(1900), Some(Task::LONG_IDLE));
+    assert_eq!(t.idle_seconds(20), None);
+    t.dlspeed = 1;
+    assert_eq!(t.idle_seconds(1900), None);
+    t.dlspeed = 0;
+    t.state = "stoppedDL".into();
+    assert_eq!(t.idle_seconds(1900), None);
 }

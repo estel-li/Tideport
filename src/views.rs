@@ -1,7 +1,12 @@
 mod dialog;
 mod downloads;
+mod home;
+mod nas;
 mod navigation;
+mod palette;
+mod preferences;
 mod resources;
+mod rules;
 
 use crate::{
     app::*,
@@ -11,7 +16,7 @@ use crate::{
 };
 use chrono::Utc;
 use gpui::{prelude::*, *};
-use gpui_component::input::Input;
+use gpui_component::{ActiveTheme, input::Input};
 
 const TEXT: u32 = 0x182336;
 const SUB: u32 = 0x596a80;
@@ -25,6 +30,44 @@ const GREEN: u32 = 0x0b946b;
 const RED: u32 = 0xc84147;
 const SIDE: u32 = 0xf5f7fb;
 
+// GPUI renders every component of this single-window workspace on its UI thread.
+// Resolve design colors consistently for captured hover and virtual-list callbacks.
+thread_local! {static DARK:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
+fn rgb(value: u32) -> Rgba {
+    if !DARK.get() {
+        return gpui::rgb(value);
+    }
+    gpui::rgb(match value {
+        WHITE => 0x161c28,
+        SIDE => 0x111723,
+        HOVER => 0x242e40,
+        TEXT => 0xeaf1fc,
+        SUB | 0x435269 => 0xb5c3d7,
+        MUTED | 0x9daabc => 0x91a4c1,
+        LINE | 0xdfe5ed | 0xdbe2ec | 0xdfe5ee => 0x303b50,
+        SEL | 0xe6f0ff | 0xdfeeff | 0xd8e9ff | 0xe0edff | 0xe7edf5 => 0x21395c,
+        BLUE => 0x3880f5,
+        GREEN | 0x15865d => 0x44ce9e,
+        RED => 0xff867b,
+        0x936514 | 0xb07613 | 0x9e6713 => 0xf9c058,
+        0xe0f5ed | 0xecfaf5 | 0xe3f6ec => 0x173a35,
+        0xfff3d9 | 0xfff2ce => 0x473520,
+        0xffefeb => 0x462a34,
+        0xeaf0f7 | 0xf6f9fd | 0xf8fafc | 0xf0f3f8 => 0x202939,
+        0xa8ceff | 0xb2cbee => 0x406899,
+        c if (c >> 16) > 209 && (c >> 8 & 255) > 209 && (c & 255) > 209 => 0x2b374b,
+        c => c,
+    })
+}
+fn foreground(c: u32) -> Rgba {
+    if c == WHITE {
+        gpui::rgb(c)
+    } else if c == BLUE && DARK.get() {
+        gpui::rgb(0x77b1ff)
+    } else {
+        rgb(c)
+    }
+}
 fn row() -> Div {
     div().flex().flex_row().items_center()
 }
@@ -40,7 +83,7 @@ fn line() -> Div {
 fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
         .text_size(px(size))
-        .text_color(rgb(color))
+        .text_color(foreground(color))
         .child(text.into())
 }
 fn bold(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
@@ -51,7 +94,7 @@ fn ic(path: &'static str, size: f32, color: u32) -> Svg {
         .path(path)
         .size(px(size))
         .flex_none()
-        .text_color(rgb(color))
+        .text_color(foreground(color))
 }
 fn dot(color: u32) -> Div {
     div().size(px(7.)).rounded_full().bg(rgb(color)).flex_none()
@@ -219,19 +262,51 @@ impl Desk {
                             cx.notify()
                         })),
                 )
-                .child(
-                    row()
-                        .id("order")
-                        .gap(px(6.))
-                        .px(px(7.))
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .child(ic("sort", 15., SUB))
-                        .child(label(self.resource_order().label(), 12., SUB))
-                        .on_click(cx.listener(|app, _, _, cx| app.cycle_order(cx))),
+                .when(self.page == Page::History, |s| {
+                    s.child(
+                        small("clear-view-history", "icons/delete.svg", SUB)
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("清空浏览记录").build(w, cx)
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| app.clear_history(cx))),
+                    )
+                })
+                .when(
+                    matches!(
+                        self.page,
+                        Page::All | Page::Site(_) | Page::Free | Page::Today | Page::Library
+                    ),
+                    |s| {
+                        s.child(
+                            small(
+                                "group-versions",
+                                "layers",
+                                if self.library.prefs.group { BLUE } else { SUB },
+                            )
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("聚合同片版本").build(w, cx)
+                            })
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.preference(|p| p.group = !p.group, w, cx)
+                            })),
+                        )
+                    },
                 )
+                .when(self.page != Page::History, |s| {
+                    s.child(
+                        row()
+                            .id("order")
+                            .gap(px(6.))
+                            .px(px(7.))
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .child(ic("sort", 15., SUB))
+                            .child(label(self.resource_order().label(), 12., SUB))
+                            .on_click(cx.listener(|app, _, _, cx| app.cycle_order(cx))),
+                    )
+                })
                 .child(
                     small(
                         "layout",
@@ -247,7 +322,12 @@ impl Desk {
             })
     }
     fn step(&mut self, delta: isize, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Form::Palette)) {
+            self.move_result(delta, cx);
+            return;
+        }
         if self.enlarged.is_some()
+            || self.desktop.shield
             || self.modal.is_some()
             || self.search.read(cx).focus_handle(cx).is_focused(w)
         {
@@ -278,8 +358,13 @@ impl Desk {
         if self.page != Page::Tasks {
             self.fresh.remove(selected);
             self.covers.select_gallery(selected);
+            let id = selected.clone();
+            self.record_view(&id);
+            if self.desktop.preview.is_some() {
+                self.desktop.preview = Some(0);
+            }
         }
-        let row = if self.library.grid && self.page != Page::Tasks {
+        let row = if self.library.grid && !matches!(self.page, Page::Tasks | Page::Versions(_)) {
             idx / self.grid_cols.max(1)
         } else {
             idx
@@ -310,11 +395,12 @@ fn empty(icon: &'static str, title: &str, hint: &str) -> Div {
 
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        DARK.set(cx.theme().is_dark());
         if self.restore_focus {
             self.restore_focus = false;
             self.focus.focus(w);
         }
-        let downloads = self.page == Page::Tasks;
+        let width = f32::from(w.viewport_size().width);
         let mut body = col().flex_1().min_w_0().h_full().child(self.toolbar(cx));
         if let Some((msg, bad)) = &self.notice {
             let color = if *bad { RED } else { GREEN };
@@ -338,11 +424,16 @@ impl Render for Desk {
                     ),
             )
         }
-        body = body.child(if downloads {
-            self.downloads(cx)
-        } else {
-            self.resources(f32::from(w.viewport_size().width), cx)
-        });
+        if !self.desktop.shield {
+            body = body.child(match self.page {
+                Page::Home => self.home(width, cx),
+                Page::Preferences => self.preferences(cx),
+                Page::Tasks => self.downloads(cx),
+                Page::Rules => self.rules_page(width, cx),
+                Page::Basket => self.basket(width, cx),
+                _ => self.resources(width, cx),
+            });
+        }
         let content = row()
             .relative()
             .size_full()
@@ -352,9 +443,36 @@ impl Render for Desk {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .key_context("Workspace")
-            .on_action(|_: &crate::Close, w, _| w.remove_window())
+            .on_action(cx.listener(|app, _: &crate::Close, w, cx| {
+                if app.should_close(w, cx) {
+                    w.remove_window()
+                }
+            }))
+            .on_action(cx.listener(|app, _: &crate::LockPrivate, w, cx| app.privacy(w, cx)))
+            .on_action(cx.listener(|app, _: &crate::GlobalSearch, w, cx| app.open_palette(w, cx)))
+            .on_action(cx.listener(|app, _: &crate::Preferences, w, cx| {
+                if app.modal.is_none() && !app.desktop.shield {
+                    app.navigate(Page::Preferences, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|app, _: &crate::Preview, w, cx| app.quicklook(w, cx)))
+            .on_action(cx.listener(|app, _: &crate::LeftImage, _, cx| app.turn_image(-1, cx)))
+            .on_action(cx.listener(|app, _: &crate::RightImage, _, cx| app.turn_image(1, cx)))
+            .on_drop(cx.listener(|app, files: &ExternalPaths, w, cx| {
+                if !app.desktop.shield
+                    && app.modal.is_none()
+                    && app.desktop.preview.is_none()
+                    && app.enlarged.is_none()
+                {
+                    app.dropped_torrents(files.paths().to_vec(), w, cx)
+                }
+            }))
             .on_action(cx.listener(|app, _: &crate::Find, w, cx| {
-                if app.modal.is_none() && app.enlarged.is_none() {
+                if app.modal.is_none() && app.enlarged.is_none() && !app.desktop.shield {
+                    if matches!(app.page, Page::Home | Page::Preferences) {
+                        app.open_palette(w, cx);
+                        return;
+                    }
                     app.search.update(cx, |v, cx| v.focus(w, cx))
                 }
             }))
@@ -380,9 +498,19 @@ impl Render for Desk {
             .on_action(cx.listener(|app, _: &crate::Cancel, w, cx| app.dismiss(w, cx)))
             .on_action(cx.listener(|app, _: &crate::Next, w, cx| app.step(1, w, cx)))
             .on_action(cx.listener(|app, _: &crate::Previous, w, cx| app.step(-1, w, cx)))
-            .child(self.sidebar(cx))
-            .child(body)
-            .when_some(self.modal.as_ref(), |v, f| v.child(self.modal_view(f, cx)))
+            .when(!self.desktop.shield, |v| {
+                v.child(self.sidebar(f32::from(w.viewport_size().height) < 760., cx))
+                    .child(body)
+            })
+            .when(self.desktop.shield, |v| v.child(self.privacy_view(cx)))
+            .when(
+                self.desktop.preview.is_some() && !self.desktop.shield,
+                |v| v.child(self.preview_view(cx)),
+            )
+            .when_some(
+                self.modal.as_ref().filter(|_| !self.desktop.shield),
+                |v, f| v.child(self.modal_view(f, cx)),
+            )
             .when_some(self.enlarged.clone(), |s, poster| {
                 s.child(
                     col()

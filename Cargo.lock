@@ -4043,6 +4043,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-user-notifications"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
+dependencies = [
+ "bitflags 2.13.3",
+ "block2",
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc_exception"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6168,9 +6180,10 @@ dependencies = [
 
 [[package]]
 name = "tideport"
-version = "0.4.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
+ "block2",
  "chrono",
  "directories",
  "embed-resource",
@@ -6180,12 +6193,18 @@ dependencies = [
  "html5ever",
  "image",
  "markup5ever_rcdom",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-user-notifications",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "ring",
  "roxmltree 0.21.3",
  "rusqlite",
  "security-framework",
+ "semver",
  "serde",
  "serde_json",
  "sha1",

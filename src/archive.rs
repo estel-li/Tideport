@@ -67,6 +67,7 @@ struct Inner {
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub dates: Vec<(String, (i64, i64))>,
     pub items: Vec<Item>,
     pub last: Option<i64>,
 }
@@ -182,6 +183,70 @@ impl Archive {
             .lock()
             .map_err(|_| anyhow!("本地数据库暂时不可用"))
     }
+
+    /// Take a consistent snapshot, including committed pages still in the WAL.
+    pub(crate) fn snapshot_to(&self, path: &Path) -> Result<()> {
+        self.db()?
+            .backup(rusqlite::MAIN_DB, path, rusqlite::backup::NO_PROGRESS)?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_snapshot(path: &Path, key: Option<&[u8]>) -> Result<()> {
+        // Never consult or generate an OS credential while verifying an import.
+        let key = key.map(cipher).transpose()?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version == 2, "归档版本不兼容");
+        // Backups are produced by this version of Archive. Reject extra
+        // objects (including views and triggers), not just missing columns.
+        fn schema(db: &Connection) -> Result<Vec<String>> {
+            let mut stmt = db.prepare(
+                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        }
+        let expected = Connection::open_in_memory()?;
+        expected.execute_batch(SCHEMA)?;
+        expected.execute_batch(PRIVACY_SCHEMA)?;
+        ensure!(schema(&db)? == schema(&expected)?, "归档结构不兼容");
+        let status: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+        ensure!(
+            status == "ok" && !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "归档未通过完整性验证"
+        );
+        let mut stmt = db.prepare("SELECT source,id,payload,fingerprint FROM entries")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let mut payload: Vec<u8> = row.get(2)?;
+            let bytes = unseal(
+                key.as_ref().context("缺少归档凭据")?,
+                &format!("{source}/{id}"),
+                &mut payload,
+            )?;
+            ensure!(
+                &Sha256::digest(bytes)[..] == row.get_ref(3)?.as_blob()?
+                    && Record::decode(bytes, "")?.id == id,
+                "归档条目无效"
+            );
+        }
+        Ok(())
+    }
+
+    /// Final commit of a validated import. SQLite rolls its destination
+    /// transaction back if the online backup fails. The caller quits on
+    /// success because existing Archive handles cache the previous key.
+    pub(crate) fn install_snapshot(&self, path: &Path) -> Result<()> {
+        let mut db = self.db()?;
+        db.restore(rusqlite::MAIN_DB, path, rusqlite::backup::NO_PROGRESS)?;
+        // Late poster downloads from the old profile must not be committed.
+        let _ = db.execute_batch("PRAGMA query_only=ON;");
+        Ok(())
+    }
     pub fn adult_password_set(&self) -> Result<bool> {
         Ok(self
             .db()?
@@ -206,6 +271,34 @@ impl Archive {
             params![salt, verifier],
         )?;
         Ok(())
+    }
+    pub fn change_password(&self, old: Option<&str>, password: &str) -> Result<bool> {
+        ensure!(!password.is_empty(), "请输入新密码");
+        let Some(old) = old else {
+            self.set_adult_password(password)?;
+            return Ok(true);
+        };
+        let (salt, verifier): ([u8; 16], [u8; 32]) = self.db()?.query_row(
+            "SELECT salt,verifier FROM adult_password WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if pbkdf2::verify(PBKDF2_HMAC_SHA256, ROUNDS, &salt, old.as_bytes(), &verifier).is_err() {
+            return Ok(false);
+        }
+        let new_salt = random::<16>()?;
+        let mut new_verifier = [0; 32];
+        pbkdf2::derive(
+            PBKDF2_HMAC_SHA256,
+            ROUNDS,
+            &new_salt,
+            password.as_bytes(),
+            &mut new_verifier,
+        );
+        Ok(self.db()?.execute(
+            "UPDATE adult_password SET salt=?,verifier=? WHERE id=1 AND verifier=?",
+            params![new_salt, new_verifier, verifier],
+        )? == 1)
     }
     pub fn verify_adult_password(&self, password: &str) -> Result<bool> {
         let (salt, verifier): ([u8; 16], [u8; 32]) = self.db()?.query_row(
@@ -281,17 +374,19 @@ impl Archive {
             )
             .optional()?;
         let mut items = Vec::new();
+        let mut dates = Vec::new();
         if last.is_some() {
             let mut stmt = db.prepare(
-                "SELECT id,payload FROM entries WHERE source=?1 ORDER BY published DESC",
+                "SELECT id,payload,first_seen,changed_at FROM entries WHERE source=?1 ORDER BY published DESC",
             )?;
             let mut rows = stmt.query([&source])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
                 items.push(self.decode_entry(&db, &source, &id, &f.label, row.get(1)?)?);
+                dates.push((id, (row.get(2)?, row.get(3)?)));
             }
         }
-        Ok(Snapshot { items, last })
+        Ok(Snapshot { items, last, dates })
     }
 
     pub fn merge(&self, f: &Feed, items: Vec<Item>, now: i64) -> Result<Delta> {
@@ -418,6 +513,36 @@ mod tests {
         assert!(archive.0.key.set(cipher(&[23; 32]).unwrap()).is_ok());
         archive
     }
+
+    #[test]
+    fn snapshot_includes_live_wal_and_checks_all_credentials_before_install() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("source.sqlite3"));
+        let feed = source();
+        let record = item(&feed, "1", "Sea");
+        let image = b"test poster";
+        db.merge(&feed, vec![record.clone()], 1234).unwrap();
+        db.store_poster("cover", image).unwrap();
+        let snapshot = dir.path().join("backup.sqlite3");
+        db.snapshot_to(&snapshot).unwrap();
+        assert!(Archive::validate_snapshot(&snapshot, None).is_err());
+        assert!(Archive::validate_snapshot(&snapshot, Some(&[24; 32])).is_err());
+        Archive::validate_snapshot(&snapshot, Some(&[23; 32])).unwrap();
+        let target = dir.path().join("destination.sqlite3");
+        test_db(&target).install_snapshot(&snapshot).unwrap();
+        let reopened = test_db(&target);
+        assert_eq!(reopened.poster("cover").unwrap().unwrap(), image);
+        let loaded = reopened.restore(&feed).unwrap();
+        assert_eq!(loaded.last, Some(1234));
+        assert_eq!(loaded.items[0].url, record.url);
+        let conn = Connection::open(&snapshot).unwrap();
+        conn.execute_batch("CREATE VIEW unwanted AS SELECT 1")
+            .unwrap();
+        assert!(Archive::validate_snapshot(&snapshot, Some(&[23; 32])).is_err());
+        conn.execute_batch("DROP VIEW unwanted; UPDATE entries SET payload=x'01'")
+            .unwrap();
+        assert!(Archive::validate_snapshot(&snapshot, Some(&[23; 32])).is_err());
+    }
     fn source() -> Feed {
         Feed {
             label: "样例".into(),
@@ -468,6 +593,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn password_change_requires_current_password_and_relocks() {
+        let dir = tempdir().unwrap();
+        let db = Archive::at(&dir.path().join("db.sqlite3")).unwrap();
+        assert!(db.change_password(None, "x").unwrap());
+        assert!(!db.change_password(Some("y"), "new").unwrap());
+        assert!(db.change_password(Some("x"), "new").unwrap());
+        assert!(!db.verify_adult_password("x").unwrap());
+        assert!(db.verify_adult_password("new").unwrap());
+    }
     #[test]
     fn single_character_password_uses_fresh_random_salt() {
         let dir = tempdir().unwrap();
@@ -548,6 +683,8 @@ mod tests {
         let db = test_db(&path);
         let local = db.restore(&f).unwrap();
         assert_eq!(local.last, Some(130));
+        assert!(local.dates.contains(&(b.id.clone(), (100, 110))));
+        assert!(local.dates.contains(&(a.id.clone(), (100, 100))));
         assert_eq!(local.items.len(), 3);
         let edited = local.items.iter().find(|i| i.id == b.id).unwrap();
         assert_eq!(edited.title, updated.title);

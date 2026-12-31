@@ -389,6 +389,24 @@ impl Covers {
         self.pump(db, cx);
         Some(page)
     }
+    pub fn preview(
+        &mut self,
+        db: &Archive,
+        item: &Item,
+        index: usize,
+        cx: &mut Context<Desk>,
+    ) -> Picture {
+        let m = &item.meta;
+        let picture = if index == 0 {
+            self.request(&m.poster_key, &m.poster, m.station_image, Purpose::Poster)
+        } else if let Some(url) = m.gallery.get(index - 1) {
+            self.request(&key(url), url, m.station_image, Purpose::Gallery)
+        } else {
+            Picture::Unavailable
+        };
+        self.pump(db, cx);
+        picture
+    }
     pub fn reset_queue(&mut self) {
         self.pending.clear();
         self.wanted.clear();

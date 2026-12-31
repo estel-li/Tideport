@@ -29,7 +29,7 @@ fn subscription_to_nas_with_pause_resume_and_duplicate_check() {
             "auth/login",
             "app/version",
             "app/defaultSavePath",
-            "torrents/info",
+            "sync/maindata",
             "torrents/info",
             "torrents/add",
             "torrents/info",
@@ -74,7 +74,8 @@ fn subscription_to_nas_with_pause_resume_and_duplicate_check() {
                 2=>{assert_eq!(body,"username=admin&password=a%26b");"Ok.".into()}
                 3=>"v5.1.1".into(),
                 4=>"/media".into(),
-                5|6=>"[]".into(),
+                5=>r#"{"torrents":{},"server_state":{"free_space_on_disk":1048576,"global_ratio":"2.35"}}"#.into(),
+                6=>"[]".into(),
                 7=>{
                     for marker in [PAYLOAD,"name=\"torrents\"","name=\"tags\"","name=\"category\"","name=\"savepath\"","/media/doc","video","Tag"]{
                         assert!(body.contains(marker),"missing {marker}")
@@ -109,9 +110,11 @@ fn subscription_to_nas_with_pause_resume_and_duplicate_check() {
         base: addr,
         user: "admin".into(),
         pass: "a&b".into(),
+        ..Default::default()
     })
     .unwrap();
-    assert!(list.is_empty());
+    assert!(list.tasks.is_empty());
+    assert_eq!(list.stats.free(), Some(1048576));
     let (list, _, created) = client
         .add(
             bytes.clone(),
@@ -144,6 +147,7 @@ fn a_200_login_failure_does_not_trigger_more_requests() {
         base,
         user: "admin".into(),
         pass: "secret".into(),
+        ..Default::default()
     })
     .err()
     .unwrap();
@@ -163,5 +167,53 @@ fn sensitive_addresses_are_not_exposed_in_error_messages() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("403") && !err.contains("PRIVATE"));
+    mock.join().unwrap();
+}
+
+#[test]
+fn sync_handles_missing_map_numeric_ratio_and_legacy_task_fallback() {
+    let (s, base) = start();
+    let mock = thread::spawn(move || {
+        for (method, body) in [
+            ("app/version", "v4.6.0"),
+            ("app/defaultSavePath", "/media"),
+            (
+                "sync/maindata",
+                r#"{"full_update":true,"server_state":{"global_ratio":1.25,"free_space_on_disk":42}}"#,
+            ),
+            ("torrents/info", "[]"),
+            (
+                "sync/maindata",
+                r#"{"torrents":{"abc":{"added_on":1},"def":{"added_on":2}},"server_state":{"free_space_on_disk":-1}}"#,
+            ),
+            ("sync/maindata", "not supported"),
+            ("torrents/info", r#"[{"hash":"def","state":"pausedDL"}]"#),
+            ("torrents/resume", ""),
+            ("torrents/info", r#"[{"hash":"def","state":"downloading"}]"#),
+        ] {
+            let req = s.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(
+                req.url().split('?').next().unwrap(),
+                format!("/api/v2/{method}")
+            );
+            let status = if body == "not supported" { 404 } else { 200 };
+            req.respond(Response::from_string(body).with_status_code(status))
+                .unwrap();
+        }
+    });
+    let (client, snap) = Qb::connect(&Endpoint {
+        base,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(snap.tasks.is_empty());
+    assert_eq!(snap.stats.global_ratio.as_deref(), Some("1.25"));
+    assert_eq!(snap.stats.free(), Some(42));
+    let second = client.snapshot().unwrap();
+    assert_eq!(second.tasks[0].hash, "def");
+    assert_eq!(second.stats.free(), None);
+    let fallback = client.snapshot().unwrap();
+    assert!(fallback.tasks[0].stopped());
+    assert!(client.change(&fallback.tasks[0]).unwrap()[0].running());
     mock.join().unwrap();
 }

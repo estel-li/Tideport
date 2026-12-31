@@ -11,7 +11,7 @@ fn nav(
     row()
         .id(("nav", key))
         .w_full()
-        .h(px(38.))
+        .h(px(34.))
         .gap(px(11.))
         .px(px(12.))
         .rounded(px(8.))
@@ -39,8 +39,8 @@ fn nav(
 }
 
 impl Desk {
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let mut base = col()
+    pub(super) fn sidebar(&self, tight: bool, cx: &mut Context<Self>) -> Div {
+        let base = col()
             .w(px(204.))
             .h_full()
             .flex_none()
@@ -49,14 +49,20 @@ impl Desk {
             .border_color(rgb(LINE))
             .child(
                 div()
-                    .h(px(if cfg!(windows) { 18. } else { 50. }))
+                    .h(px(if cfg!(windows) {
+                        12.
+                    } else if tight {
+                        36.
+                    } else {
+                        50.
+                    }))
                     .flex_none()
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
                 row()
                     .px(px(22.))
-                    .pb(px(27.))
+                    .pb(px(if tight { 10. } else { 20. }))
                     .gap(px(10.))
                     .child(
                         img(ImageSource::Resource(Resource::Embedded("mark.svg".into())))
@@ -67,10 +73,29 @@ impl Desk {
                             .child(bold("汐港", 19., TEXT))
                             .child(label("Tideport", 12., SUB).font_weight(FontWeight::MEDIUM)),
                     ),
-            )
-            .child(bold("资料库", 12., MUTED).px(px(24.)).pb(px(8.)));
-        let mut group = col().gap(px(3.)).px(px(12.));
+            );
+        let mut browse = col()
+            .id("nav-scroll")
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex_1()
+            .when(!tight, |v| {
+                v.child(
+                    bold("资料库", 12., MUTED)
+                        .px(px(24.))
+                        .pb(px(8.))
+                        .flex_none(),
+                )
+            });
+        let mut group = col().flex_none().gap(px(1.)).px(px(12.));
         for (idx, (title, icon, num, page)) in [
+            ("发现", "compass", 0, Page::Home),
+            (
+                "今日更新",
+                "icons/calendar.svg",
+                self.catalog.today,
+                Page::Today,
+            ),
             (
                 "全部资源",
                 "collection",
@@ -86,6 +111,16 @@ impl Desk {
                     .count(),
                 Page::Stars,
             ),
+            (
+                "心愿与追更",
+                "icons/bell.svg",
+                self.rules.unread(),
+                Page::Rules,
+            ),
+            ("免费专区", "gift", self.catalog.free, Page::Free),
+            ("浏览历史", "clock", 0, Page::History),
+            ("媒体库", "film", 0, Page::Library),
+            ("下载篮", "basket", self.basket_count(), Page::Basket),
             ("下载任务", "download", self.tasks.len(), Page::Tasks),
         ]
         .into_iter()
@@ -93,14 +128,16 @@ impl Desk {
         {
             group = group.child(
                 nav(title.into(), icon, num, page == self.page, idx)
+                    .when(tight, |v| v.h(px(29.)))
                     .on_click(cx.listener(move |app, _, w, cx| app.navigate(page.clone(), w, cx))),
             );
         }
-        base = base.child(group).child(
+        browse = browse.child(group).child(
             row()
                 .pl(px(24.))
                 .pr(px(14.))
-                .pt(px(23.))
+                .pt(px(if tight { 5. } else { 13. }))
+                .flex_none()
                 .pb(px(5.))
                 .child(bold("订阅源", 12., MUTED))
                 .child(gap())
@@ -109,12 +146,7 @@ impl Desk {
                         .on_click(cx.listener(|app, _, w, cx| app.open(Form::Feed(None), w, cx))),
                 ),
         );
-        let mut feeds = col()
-            .id("feeds")
-            .px(px(12.))
-            .gap(px(3.))
-            .flex_1()
-            .overflow_y_scroll();
+        let mut feeds = col().id("feeds").px(px(12.)).gap(px(3.)).flex_none();
         let sites: Vec<String> = if self.demo() {
             vec!["馒头".into()]
         } else {
@@ -150,7 +182,13 @@ impl Desk {
             feeds = feeds.child(
                 row()
                     .id(("site", n))
-                    .h(px(if self.demo() { 38. } else { 54. }))
+                    .h(px(if self.demo() {
+                        34.
+                    } else if tight {
+                        44.
+                    } else {
+                        54.
+                    }))
                     .px(px(10.))
                     .gap(px(10.))
                     .flex_none()
@@ -210,14 +248,24 @@ impl Desk {
             0x9daabc
         };
         let running = self.tasks.iter().filter(|t| t.running()).count();
-        let dl = self.tasks.iter().map(|t| t.dlspeed).sum();
-        let ul = self.tasks.iter().map(|t| t.upspeed).sum();
-        base.child(feeds).child(
+        let dl = self
+            .tasks
+            .iter()
+            .map(|t| t.dlspeed)
+            .fold(0u64, u64::saturating_add);
+        let ul = self
+            .tasks
+            .iter()
+            .map(|t| t.upspeed)
+            .fold(0u64, u64::saturating_add);
+        base.child(browse.child(feeds)).child(
             col()
                 .px(px(14.))
-                .pb(px(16.))
-                .gap(px(11.))
-                .when(!self.demo() && self.covers.total() > 0, |v| {
+                .pb(px(10.))
+                .pt(px(6.))
+                .flex_none()
+                .gap(px(5.))
+                .when(!tight && !self.demo() && self.covers.total() > 0, |v| {
                     let covers = &self.covers;
                     let color = if covers.saved == covers.total() {
                         GREEN
@@ -269,19 +317,29 @@ impl Desk {
                 .child(
                     col()
                         .id("qb-panel")
-                        .gap(px(9.))
+                        .gap(px(if tight { 4. } else { 9. }))
                         .rounded(px(11.))
                         .border_1()
                         .border_color(rgb(0xdfe5ed))
                         .bg(rgb(WHITE))
-                        .p(px(13.))
+                        .p(px(if tight { 8. } else { 13. }))
                         .cursor_pointer()
                         .hover(|s| s.border_color(rgb(0xb2cbee)))
                         .child(
                             row()
                                 .gap(px(8.))
                                 .child(ic("server", 17., SUB))
-                                .child(bold("qBittorrent", 13., TEXT))
+                                .child(
+                                    bold(
+                                        self.settings.qb.as_ref().map_or_else(
+                                            || "qBittorrent".to_string(),
+                                            |e| e.name.clone(),
+                                        ),
+                                        13.,
+                                        TEXT,
+                                    )
+                                    .truncate(),
+                                )
                                 .child(gap())
                                 .child(ic("icons/chevron-right.svg", 14., MUTED)),
                         )
@@ -294,7 +352,7 @@ impl Desk {
                             12.,
                             if connected { GREEN } else { SUB },
                         )))
-                        .when(connected, |v| {
+                        .when(connected && !tight, |v| {
                             v.child(
                                 col()
                                     .gap(px(4.))
@@ -322,35 +380,71 @@ impl Desk {
                             MUTED,
                         ))
                         .on_click(cx.listener(|app, _, w, cx| app.open(Form::Qb, w, cx))),
+                )
+                .child(
+                    nav(
+                        if self.desktop.update.is_some() {
+                            "偏好设置 · 有更新".into()
+                        } else {
+                            "偏好设置".into()
+                        },
+                        "icons/settings-2.svg",
+                        0,
+                        self.page == Page::Preferences,
+                        1000,
+                    )
+                    .on_click(cx.listener(|app, _, w, cx| app.navigate(Page::Preferences, w, cx))),
                 ),
         )
     }
 
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let title = match &self.page {
+            Page::Home => "发现",
+            Page::Today => "今日更新",
+            Page::Free => "免费专区",
+            Page::History => "浏览历史",
+            Page::Library => "媒体库",
+            Page::Versions(_) => "版本对比",
+            Page::Rules => "心愿与追更",
+            Page::Basket => "下载篮",
+            Page::Preferences => "偏好设置",
             Page::All => "全部资源",
             Page::Stars => "我的收藏",
             Page::Tasks => "下载任务",
             Page::Site(n) => n,
         };
-        let tasks = self.page == Page::Tasks;
+        let tasks = matches!(self.page, Page::Tasks | Page::Basket);
+        let global = matches!(self.page, Page::Home | Page::Preferences);
+        let rule_page = self.page == Page::Rules;
         let busy = if tasks {
             self.polling
         } else {
             self.restoring || self.schedule.active()
         };
         row()
-            .h(px(70.))
+            .h(px(64.))
             .w_full()
             .px(px(24.))
             .gap(px(12.))
             .flex_none()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(bold(title.to_owned(), 21., TEXT).truncate().max_w(px(200.)))
-            .when(self.demo() && !tasks && self.page != Page::Stars, |s| {
-                s.child(pill("示例数据", 0xfff3d9, 0x9e6713))
+            .when(matches!(self.page, Page::Versions(_)), |row| {
+                row.child(
+                    small("back", "icons/chevron-left.svg", SUB)
+                        .on_click(cx.listener(|app, _, w, cx| app.navigate(Page::All, w, cx))),
+                )
             })
+            .child(bold(title.to_owned(), 21., TEXT).truncate().max_w(px(200.)))
+            .when(
+                self.demo()
+                    && matches!(
+                        self.page,
+                        Page::Home | Page::All | Page::Site(_) | Page::Today
+                    ),
+                |s| s.child(pill("示例数据", 0xfff3d9, 0x9e6713)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -358,41 +452,77 @@ impl Desk {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                row()
-                    .w(px(267.))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0xf8fafc))
-                    .child(ic("icons/search.svg", 16., MUTED))
-                    // Keep Tab and Shift+Tab inside the modal. A disabled Input is
-                    // still a tab stop, so render the search field as text here.
-                    .child(div().flex_1().min_w_0().child(if self.modal.is_some() {
-                        let query = self.search.read(cx).value();
-                        if query.is_empty() {
-                            label(self.page.search_hint(), 14., MUTED)
-                        } else {
-                            label(query, 14., TEXT)
-                        }
-                        .truncate()
-                        .into_any_element()
-                    } else {
-                        Input::new(&self.search)
-                            .appearance(false)
-                            .focus_bordered(false)
-                            .cleanable(true)
-                            .into_any_element()
-                    }))
-                    .when(self.search.read(cx).value().is_empty(), |s| {
-                        s.child(
-                            label(if cfg!(windows) { "Ctrl K" } else { "⌘ K" }, 11., MUTED)
-                                .flex_none(),
-                        )
-                    }),
+                small("privacy", "icons/eye-off.svg", SUB)
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("隐私模式")
+                            .action(&crate::LockPrivate, None)
+                            .build(w, cx)
+                    })
+                    .on_click(cx.listener(|app, _, w, cx| app.privacy(w, cx))),
             )
+            .when(global, |s| {
+                s.child(
+                    row()
+                        .id("palette")
+                        .h(px(34.))
+                        .w(px(267.))
+                        .px(px(11.))
+                        .rounded(px(9.))
+                        .gap(px(8.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(SIDE))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(BLUE)))
+                        .child(ic("icons/search.svg", 16., SUB))
+                        .child(label("全局搜索", 13., MUTED))
+                        .child(gap())
+                        .child(label(
+                            if cfg!(windows) { "Ctrl P" } else { "⌘ P" },
+                            12.,
+                            MUTED,
+                        ))
+                        .on_click(cx.listener(|app, _, w, cx| app.open_palette(w, cx))),
+                )
+            })
+            .when(!global, |s| {
+                s.child(
+                    row()
+                        .w(px(242.))
+                        .h(px(34.))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(0xf8fafc))
+                        .child(ic("icons/search.svg", 16., MUTED))
+                        // Keep Tab and Shift+Tab inside the modal. A disabled Input is
+                        // still a tab stop, so render the search field as text here.
+                        .child(div().flex_1().min_w_0().child(if self.modal.is_some() {
+                            let query = self.search.read(cx).value();
+                            if query.is_empty() {
+                                label(self.page.search_hint(), 14., MUTED)
+                            } else {
+                                label(query, 14., TEXT)
+                            }
+                            .truncate()
+                            .into_any_element()
+                        } else {
+                            Input::new(&self.search)
+                                .appearance(false)
+                                .focus_bordered(false)
+                                .cleanable(true)
+                                .into_any_element()
+                        }))
+                        .when(self.search.read(cx).value().is_empty(), |s| {
+                            s.child(
+                                label(if cfg!(windows) { "Ctrl K" } else { "⌘ K" }, 11., MUTED)
+                                    .flex_none(),
+                            )
+                        }),
+                )
+            })
             .child(
                 small("refresh", "refresh", if busy { BLUE } else { SUB })
                     .on_click(cx.listener(|app, _, _, cx| app.refresh(cx))),
@@ -403,6 +533,8 @@ impl Desk {
                     "icons/plus.svg",
                     if tasks {
                         "添加种子"
+                    } else if rule_page {
+                        "新建心愿"
                     } else {
                         "添加订阅"
                     },
@@ -411,6 +543,8 @@ impl Desk {
                 .on_click(cx.listener(move |app, _, w, cx| {
                     if tasks {
                         app.pick(w, cx)
+                    } else if rule_page {
+                        app.open_rule(None, None, w, cx)
                     } else {
                         app.open(Form::Feed(None), w, cx)
                     }

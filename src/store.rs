@@ -102,18 +102,86 @@ impl Default for Feed {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Endpoint {
+    #[serde(default = "default_name")]
+    pub name: String,
     pub base: String,
     pub user: String,
     pub pass: String,
 }
 
+fn default_name() -> String {
+    "NAS".into()
+}
+
+impl Endpoint {
+    pub fn key(&self) -> String {
+        DownloadPaths::key(self, "device", "")
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub feeds: Vec<Feed>,
+    // Preserve the 0.4 connection as the active downloader on upgrade.
     pub qb: Option<Endpoint>,
+    #[serde(default)]
+    pub other_qb: Vec<Endpoint>,
+    #[serde(default)]
+    pub routes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub media: crate::media::MediaConfig,
 }
 
 impl Settings {
+    pub fn devices(&self) -> impl Iterator<Item = &Endpoint> {
+        self.qb.iter().chain(self.other_qb.iter())
+    }
+    pub fn target(&self, kind: &str) -> Option<&Endpoint> {
+        self.routes
+            .get(kind)
+            .and_then(|name| self.devices().find(|e| &e.name == name))
+            .or(self.qb.as_ref())
+    }
+    pub fn activate(&mut self, name: &str) {
+        if let Some(index) = self.other_qb.iter().position(|e| e.name == name)
+            && let Some(active) = self.qb.as_mut()
+        {
+            std::mem::swap(active, &mut self.other_qb[index]);
+        }
+    }
+    pub fn forget_active(&mut self) {
+        if let Some(old) = self.qb.take() {
+            self.routes.retain(|_, name| name != &old.name);
+        }
+        self.qb = self.other_qb.pop();
+    }
+    pub fn configure(&mut self, endpoint: Endpoint, new: bool, kinds: &[String]) -> Result<()> {
+        anyhow::ensure!(
+            !endpoint.name.is_empty()
+                && endpoint.name.chars().count() <= 20
+                && !endpoint.name.contains("://"),
+            "请填写 1 到 20 字的下载器名称"
+        );
+        anyhow::ensure!(
+            !self
+                .devices()
+                .skip(usize::from(!new))
+                .any(|e| e.name == endpoint.name || e.key() == endpoint.key()),
+            "下载器名称或地址与账号组合已存在"
+        );
+        if let Some(old) = self.qb.take() {
+            if new {
+                self.other_qb.push(old)
+            } else {
+                self.routes.retain(|_, name| name != &old.name);
+            }
+        }
+        for kind in kinds {
+            self.routes.insert(kind.clone(), endpoint.name.clone());
+        }
+        self.qb = Some(endpoint);
+        Ok(())
+    }
     pub fn load() -> Result<Self> {
         match Secret::Connections.read()? {
             Some(s) => Ok(serde_json::from_slice(&s).context("本机连接设置无法解析")?),
@@ -121,7 +189,7 @@ impl Settings {
         }
     }
     pub fn save(&self) -> Result<()> {
-        if self.feeds.is_empty() && self.qb.is_none() {
+        if self.feeds.is_empty() && self.media.is_empty() && self.qb.is_none() {
             return Secret::Connections.remove();
         }
         Secret::Connections.write(&serde_json::to_vec(self)?)
@@ -175,9 +243,12 @@ impl Favorite {
 #[serde(default)]
 pub struct Library {
     pub grid: bool,
+    pub prefs: crate::preferences::Preferences,
+    pub browsed: Vec<String>,
     pub stars: BTreeMap<String, Favorite>,
     pub sent: BTreeMap<String, String>,
     pub paths: DownloadPaths,
+    pub history: Vec<crate::nas::History>,
 }
 
 impl Library {

@@ -56,12 +56,53 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+    fn length(&mut self) -> Result<u64> {
+        ensure!(self.pop()? == b'i', "种子文件大小无效");
+        u64::try_from(self.number(b'e')?).map_err(|_| anyhow!("种子文件大小无效"))
+    }
+    // A v2 tree uses an empty key for the file attributes dictionary.
+    fn tree_size(&mut self, depth: usize, attributes: bool) -> Result<u64> {
+        ensure!(depth < 64 && self.pop()? == b'd', "种子文件列表无效");
+        let mut total = 0u64;
+        while self.0.first() != Some(&b'e') {
+            let key = self.string()?;
+            let size = if !attributes {
+                self.tree_size(depth + 1, key.is_empty())?
+            } else if key == b"length" {
+                self.length()?
+            } else {
+                self.skip(depth + 1)?;
+                continue;
+            };
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("种子文件大小异常"))?;
+        }
+        self.pop()?;
+        Ok(total)
+    }
+    fn files_size(&mut self) -> Result<u64> {
+        ensure!(self.pop()? == b'l', "种子文件列表无效");
+        let mut total = 0u64;
+        while self.0.first() != Some(&b'e') {
+            total = total
+                .checked_add(self.tree_size(2, true)?)
+                .ok_or_else(|| anyhow!("种子文件大小异常"))?;
+        }
+        self.pop()?;
+        Ok(total)
+    }
 }
 
 pub fn hashes(data: &[u8]) -> Result<Vec<String>> {
+    inspect(data).map(|(hashes, _)| hashes)
+}
+
+pub fn inspect(data: &[u8]) -> Result<(Vec<String>, u64)> {
     let mut r = Reader(data);
     ensure!(r.pop()? == b'd', "未取得种子文件，链接可能已失效或需要登录");
     let mut hashes = vec![];
+    let mut size = 0;
     while r.0.first() != Some(&b'e') {
         if r.string()? != b"info" {
             r.skip(0)?;
@@ -75,6 +116,19 @@ pub fn hashes(data: &[u8]) -> Result<Vec<String>> {
         let (mut name, mut v1, mut v2) = (false, false, false);
         while r.0.first() != Some(&b'e') {
             match r.string()? {
+                b"length" => {
+                    size = size.max(r.length()?);
+                    continue;
+                }
+                b"files" => {
+                    size = size.max(r.files_size()?);
+                    continue;
+                }
+                b"file tree" => {
+                    // Hybrid torrents describe the same payload in both formats.
+                    size = size.max(r.tree_size(1, false)?);
+                    continue;
+                }
                 b"name" => name = true,
                 b"pieces" => v1 = true,
                 b"meta version" => v2 = r.0.starts_with(b"i2e"),
@@ -95,7 +149,24 @@ pub fn hashes(data: &[u8]) -> Result<Vec<String>> {
         }
     }
     ensure!(r.0 == b"e" && !hashes.is_empty(), "种子不完整");
-    Ok(hashes)
+    Ok((hashes, size))
+}
+
+#[test]
+fn payload_sizes_are_taken_from_bencoded_files() {
+    for (contents, expected) in [
+        ("6:lengthi123e", 123),
+        ("5:filesld6:lengthi15eed6:lengthi27eee", 42),
+        ("9:file treed1:ad0:d6:lengthi42eeee12:meta versioni2e", 42),
+        (
+            "9:file treed1:ad0:d6:lengthi42eeee5:filesld6:lengthi42eee",
+            42,
+        ),
+    ] {
+        let binary = format!("d4:infod{contents}4:name1:a6:pieces0:ee");
+        assert_eq!(inspect(binary.as_bytes()).unwrap().1, expected);
+    }
+    assert!(inspect(b"d4:infod6:lengthi-1e4:name1:a6:pieces0:ee").is_err());
 }
 
 #[test]

@@ -11,6 +11,14 @@ impl AssetSource for Assets {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/mark.svg"))));
         }
         let shape = match path {
+            "compass" => {
+                r#"<circle cx="12" cy="12" r="9.3"/><path d="m16 8-2.2 5.8L8 16l2.2-5.8z"/>"#
+            }
+            "basket" => r#"<path d="M2 9h20l-2.5 10H4.5L2 9zm4 0 4-6m8 6-4-6m-4 10v3m4-3v3"/>"#,
+            "layers" => r#"<path d="m2 7 10-5 10 5-10 5zm0 5 10 5 10-5M2 17l10 5 10-5"/>"#,
+            "gift" => {
+                r#"<rect x="3" y="8" width="18" height="4" rx="1.3"/><path d="M5 12v8h14v-8M12 8v12m0-12Q3 8 6 3q3-3 6 5 3-8 6-5 3 5-6 5"/>"#
+            }
             "list" => r#"<path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/>"#,
             "collection" => {
                 r#"<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>"#

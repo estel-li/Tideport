@@ -5,13 +5,19 @@ use gpui_component::tooltip::Tooltip;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Bookmark {
+pub(super) enum Bookmark {
     Row,
     Poster,
     Detail,
 }
 
-fn cover(i: &Item, image: Option<Arc<RenderImage>>, width: f32, height: f32, full: bool) -> Div {
+pub(super) fn cover(
+    i: &Item,
+    image: Option<Arc<RenderImage>>,
+    width: f32,
+    height: f32,
+    full: bool,
+) -> Div {
     if i.id.starts_with("demo-") {
         return art(i.art, width, height);
     }
@@ -181,7 +187,12 @@ fn zoomable(
 }
 
 impl Desk {
-    fn bookmark(&self, item: &Item, style: Bookmark, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn bookmark(
+        &self,
+        item: &Item,
+        style: Bookmark,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let id = item.id.clone();
         let saved = self.library.stars.contains_key(&id);
         let color = if saved { BLUE } else { SUB };
@@ -278,6 +289,7 @@ impl Desk {
                 })
         };
         let found = self.linked(&i);
+        let editions = self.catalog.versions(&i.id).len();
         row()
             .id(("entry", index))
             .h(px(if demo { 76. } else { 82. }))
@@ -311,6 +323,13 @@ impl Desk {
                                     if quality == "4K" { 0xe0edff } else { 0xf0f3f8 },
                                     if quality == "4K" { BLUE } else { SUB },
                                 ))
+                            })
+                            .when(editions > 1, |v| {
+                                v.child(pill(format!("{editions} 版"), SEL, BLUE))
+                            })
+                            .when_some(i.free_label(), |v, f| v.child(pill(f, 0xe0f5ed, GREEN)))
+                            .when(self.media.find(&i).is_some(), |v| {
+                                v.child(ic("icons/circle-check.svg", 14., GREEN))
                             })
                             .when_some(found, |v, t| v.child(pill(t.status(), 0xe0f5ed, GREEN))),
                     )
@@ -346,10 +365,18 @@ impl Desk {
                     .flex_none(),
             )
             .child(label(time, 12., MUTED).w(px(75.)).text_right().flex_none())
-            .child(self.bookmark(&i, Bookmark::Row, cx))
+            .child(
+                row()
+                    .w(px(64.))
+                    .flex_none()
+                    .justify_end()
+                    .when(i.url.is_some(), |r| r.child(self.add_to_basket(&i, cx)))
+                    .child(self.bookmark(&i, Bookmark::Row, cx)),
+            )
             .on_click(cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&i, e, w, cx)))
     }
     fn choose(&mut self, item: &Item, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.record_view(&item.id);
         self.selected = item.id.clone();
         self.covers.select_gallery(&item.id);
         self.fresh.remove(&item.id);
@@ -360,7 +387,8 @@ impl Desk {
         }
     }
     fn poster_row(&mut self, n: usize, count: usize, width: f32, cx: &mut Context<Self>) -> Div {
-        let height = (width * 1.32).round();
+        let landscape = self.demo() && self.page != Page::Stars;
+        let height = (width * if landscape { 0.68 } else { 1.32 }).round();
         let mut cells = row().w_full().h(px(height + 81.)).px(px(12.)).gap(px(7.));
         for idx in n * count..((n + 1) * count).min(self.visible.len()) {
             let item = self.visible[idx].clone();
@@ -371,12 +399,39 @@ impl Desk {
                 .w(px(width))
                 .relative()
                 .justify_center()
-                .child(if item.kind == "音乐" {
+                .child(if item.kind == "音乐" && !landscape {
                     cover(&item, image, width, width, false)
                 } else {
                     cover(&item, image, width, height, false)
                 })
                 .child(self.bookmark(&item, Bookmark::Poster, cx))
+                .when_some(
+                    item.free_label().or_else(|| {
+                        let n = self.catalog.versions(&item.id).len();
+                        (n > 1).then(|| format!("{n} 个版本"))
+                    }),
+                    |s, t| {
+                        s.child(
+                            bold(t, 11., WHITE)
+                                .absolute()
+                                .left(px(6.))
+                                .bottom(px(6.))
+                                .rounded(px(6.))
+                                .bg(rgba(0x101c31ce))
+                                .py(px(3.))
+                                .px(px(6.)),
+                        )
+                    },
+                )
+                .when(item.url.is_some(), |s| {
+                    s.child(
+                        self.add_to_basket(&item, cx)
+                            .absolute()
+                            .right(px(7.))
+                            .bottom(px(6.))
+                            .bg(rgb(WHITE)),
+                    )
+                })
                 .when_some(item.meta.score(), |s, (_, score)| {
                     s.child(
                         bold(format!("★ {score}"), 11., WHITE)
@@ -417,7 +472,7 @@ impl Desk {
         }
         cells
     }
-    fn linked(&self, item: &Item) -> Option<&Download> {
+    pub(super) fn linked(&self, item: &Item) -> Option<&Download> {
         let h = self.library.sent.get(&item.id).or(item.hash.as_ref())?;
         self.tasks.iter().find(|t| t.matches(h))
     }
@@ -428,7 +483,7 @@ impl Desk {
             && !item.id.starts_with("demo-")
             && !self.items.iter().any(|live| live.id == item.id)
     }
-    fn download(&mut self, i: Item, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn download(&mut self, i: Item, w: &mut Window, cx: &mut Context<Self>) {
         if i.id.starts_with("demo-") {
             self.open(Form::Feed(None), w, cx)
         } else if let Some(t) = self.linked(&i) {
@@ -443,7 +498,7 @@ impl Desk {
         } else if i.url.is_none() {
             self.flash("此条目没有可用的种子链接，请刷新或更换订阅源", true);
             cx.notify()
-        } else if self.qb.is_none() {
+        } else if self.settings.qb.is_none() {
             self.open(Form::Qb, w, cx)
         } else {
             self.open(Form::Send(Box::new(i)), w, cx)
@@ -528,7 +583,15 @@ impl Desk {
                 row()
                     .h(px(52.))
                     .flex_none()
-                    .child(bold("资源详情", 14., TEXT))
+                    .child(bold(
+                        if self.detached_favorite(i) {
+                            "离线收藏"
+                        } else {
+                            "资源详情"
+                        },
+                        14.,
+                        TEXT,
+                    ))
                     .child(gap())
                     .child(small("copy", "icons/copy.svg", SUB).on_click(cx.listener(
                         move |app, _, _, cx| {
@@ -619,7 +682,99 @@ impl Desk {
                 }
             }
         }
+        if let Some(badge) = i.free_label() {
+            tags = tags.child(pill(badge, 0xe0f5ed, GREEN));
+        }
         info = info.child(tags);
+        let editions = self.catalog.versions(&i.id).len();
+        if editions > 1 && !matches!(self.page, Page::Versions(_)) {
+            let id = i.id.clone();
+            info = info.child(
+                row()
+                    .id("compare-versions")
+                    .flex_none()
+                    .w_full()
+                    .h(px(38.))
+                    .rounded(px(9.))
+                    .px(px(11.))
+                    .gap(px(7.))
+                    .bg(rgb(SEL))
+                    .cursor_pointer()
+                    .hover(|v| v.bg(rgb(0xdfeeff)))
+                    .child(ic("layers", 16., BLUE))
+                    .child(bold(format!("对比 {editions} 个版本"), 13., BLUE))
+                    .child(gap())
+                    .child(ic("icons/chevron-right.svg", 14., BLUE))
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.navigate(Page::Versions(id.clone()), w, cx);
+                        app.selected = id.clone();
+                    })),
+            );
+        }
+        if let Some(location) = self.media.find(i).cloned() {
+            info = info.child(
+                row()
+                    .id("in-library")
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .child(ic("icons/circle-check.svg", 15., GREEN))
+                    .child(bold("媒体库中已有 · 打开", 13., GREEN))
+                    .on_click(move |_, _, cx| match &location {
+                        crate::media::Location::Local(path) => cx.reveal_path(path),
+                        crate::media::Location::Remote(url) => cx.open_url(url),
+                    }),
+            );
+        }
+        if i.kind != ADULT {
+            let target = i.clone();
+            let mut buttons = row().gap(px(8.)).flex_wrap().child(
+                action(
+                    "watch",
+                    "icons/bell.svg",
+                    if i.kind == "剧集" {
+                        "追更"
+                    } else {
+                        "加入心愿"
+                    },
+                    false,
+                )
+                .on_click(
+                    cx.listener(move |app, _, w, cx| app.open_rule(None, Some(&target), w, cx)),
+                ),
+            );
+            if i.url.is_some() {
+                let target = i.clone();
+                buttons = buttons.child(
+                    action(
+                        "basket",
+                        "basket",
+                        if self.in_basket(i) {
+                            "移出下载篮"
+                        } else {
+                            "加入下载篮"
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| app.toggle_basket(&target, cx))),
+                );
+            }
+            info = info.child(buttons);
+        } else if i.url.is_some() {
+            let target = i.clone();
+            info = info.child(
+                action(
+                    "basket",
+                    "basket",
+                    if self.in_basket(i) {
+                        "移出下载篮"
+                    } else {
+                        "加入下载篮"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| app.toggle_basket(&target, cx))),
+            );
+        }
         if !m.detail.is_empty() || !m.douban_id.is_empty() || !m.imdb_id.is_empty() {
             info = info.child(
                 row()
@@ -724,7 +879,7 @@ impl Desk {
             )
         } else if i.url.is_none() {
             ("refresh", "刷新订阅", "当前条目没有可用的种子链接。")
-        } else if self.qb.is_none() {
+        } else if self.settings.qb.is_none() {
             ("server", "连接下载器", "先连接局域网中的 qBittorrent。")
         } else {
             ("send", "发送到 NAS", "")
@@ -764,8 +919,15 @@ impl Desk {
         panel
     }
     pub(super) fn has_kind(&self, kind: &str) -> bool {
+        if kind == ADULT && !matches!(self.page, Page::Stars | Page::Site(_) | Page::All) {
+            return false;
+        }
         match &self.page {
             Page::Stars => self.library.favorites(self.demo()).any(|i| i.kind == kind),
+            Page::Free | Page::Library | Page::Today | Page::History => self
+                .items
+                .iter()
+                .any(|i| i.kind == kind && self.matches_section(i)),
             Page::Site(site) => self
                 .items
                 .iter()
@@ -880,9 +1042,169 @@ impl Desk {
         }
         footer
     }
+    fn comparison(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(selected) = self
+            .visible
+            .iter()
+            .find(|i| i.id == self.selected)
+            .cloned()
+            .or_else(|| self.visible.first().cloned())
+        else {
+            return empty("layers", "没有可比版本", "清空搜索或返回全部资源。");
+        };
+        let mut list = col()
+            .id("comparison")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .gap(px(9.))
+            .px(px(18.))
+            .py(px(12.));
+        for (n, item) in self.visible.iter().enumerate() {
+            let i = item.clone();
+            let chosen = self.selected == i.id;
+            let done = self.linked(item).is_some() || self.library.sent.contains_key(&i.id);
+            let specs = [i.quality().to_owned(), i.meta.technical()]
+                .into_iter()
+                .filter(|k| !k.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let seed = i.seeds.map_or_else(|| "—".into(), |v| v.to_string());
+            list = list.child(
+                col()
+                    .id(("version", n))
+                    .w_full()
+                    .flex_none()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(if chosen { BLUE } else { LINE }))
+                    .bg(rgb(if chosen { SEL } else { WHITE }))
+                    .hover(|s| s.border_color(rgb(BLUE)))
+                    .p(px(14.))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(bold(i.source.clone(), 14., TEXT).truncate())
+                            .when(n == 0, |r| r.child(pill("偏好优先", 0xe0f5ed, GREEN)))
+                            .when(done, |r| r.child(pill("已发送", SEL, BLUE)))
+                            .when_some(i.free_label(), |r, txt| r.child(pill(txt, 0xe0f5ed, GREEN)))
+                            .child(gap())
+                            .when(item.url.is_some(), |s| {
+                                s.child(self.add_to_basket(item, cx))
+                            })
+                            .child(self.bookmark(item, Bookmark::Row, cx)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(bold(specs, 13., BLUE).flex_1().truncate())
+                            .child(bold(size_text(i.size), 13., TEXT).w(px(78.)).text_right())
+                            .child(ic("seed", 14., GREEN))
+                            .child(label(seed, 13., SUB).w(px(41.))),
+                    )
+                    .child(label(i.meta.original.clone(), 12., SUB).line_clamp(2))
+                    .on_click(
+                        cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&i, e, w, cx)),
+                    ),
+            );
+        }
+        row()
+            .min_h_0()
+            .flex_1()
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        bold(selected.title.clone(), 18., TEXT)
+                            .px(px(20.))
+                            .pt(px(18.))
+                            .truncate(),
+                    )
+                    .child(
+                        label(
+                            format!(
+                                "{} 个版本   ·   按体积预算、画质和做种情况排序",
+                                self.visible.len()
+                            ),
+                            12.,
+                            MUTED,
+                        )
+                        .px(px(20.))
+                        .py(px(8.)),
+                    )
+                    .child(list),
+            )
+            .child(self.inspector(&selected, cx))
+    }
+
     pub(super) fn resources(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
         let wide = width >= 1120.;
-        let mut content = col().flex_1().min_w_0().h_full().child(self.filters(cx));
+        if matches!(self.page, Page::Versions(_)) {
+            return self.comparison(cx);
+        }
+        let mut content = col().flex_1().min_w_0().h_full();
+        if self.page == Page::Library
+            && self.visible.is_empty()
+            && self.search.read(cx).value().is_empty()
+            && self.filter.is_none()
+            && !self.only_4k
+        {
+            return content
+                .p(px(24.))
+                .gap(px(18.))
+                .child(self.media_controls(cx))
+                .child(empty(
+                    "film",
+                    "没有匹配的入库资源",
+                    "需要有可供匹配的订阅，文件名请包含片名和年份或季集。",
+                ));
+        }
+        if self.page == Page::Today {
+            let mut tabs = row()
+                .w_full()
+                .px(px(14.))
+                .pt(px(12.))
+                .gap(px(4.))
+                .flex_wrap()
+                .flex_none();
+            for (n, label) in ["今日发布", "新入库", "收藏更新", "心愿命中"]
+                .iter()
+                .enumerate()
+            {
+                let count = self
+                    .items
+                    .iter()
+                    .filter(|i| self.today_matches(n, i))
+                    .count();
+                let active = self.timeline.tab == n;
+                tabs = tabs.child(
+                    bold(
+                        format!("{label}  {count}"),
+                        12.,
+                        if active { BLUE } else { SUB },
+                    )
+                    .id(("day", n))
+                    .cursor_pointer()
+                    .px(px(9.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .when(active, |v| v.bg(rgb(SEL)))
+                    .hover(|v| v.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.timeline.tab = n;
+                        app.filter = None;
+                        app.reset_view(cx);
+                        cx.notify();
+                    })),
+                );
+            }
+            content = content.child(tabs);
+        }
+        content = content.child(self.filters(cx));
         let footer = self.footer(cx);
         if self.visible.is_empty() {
             let (a, b) = if !self.search.read(cx).value().is_empty()
@@ -890,6 +1212,15 @@ impl Desk {
                 || self.only_4k
             {
                 ("没有匹配的资源", "换个关键词或调整筛选条件。")
+            } else if self.page == Page::Today {
+                ("这里还没有更新", "刷新订阅或选择其他栏目。")
+            } else if self.page == Page::Free {
+                ("暂无免费资源", "只展示订阅明确标注免费且未过期的条目。")
+            } else if self.page == Page::History {
+                (
+                    "还没有浏览记录",
+                    "从资源库打开详情后，会在这里保留最近浏览的普通资源。",
+                )
             } else if self.has_kind(ADULT) {
                 ("当前分类暂无资源", "可切换到其他分类查看。")
             } else if self.page == Page::Stars {
@@ -918,7 +1249,7 @@ impl Desk {
         }
         let area = width - 204. - 314.;
         let count = self.visible.len();
-        let cols = ((area - 12.) / 147.).floor().clamp(2., 12.) as usize;
+        let cols = self.grid_columns(width);
         self.grid_cols = cols;
         if self.library.grid {
             let w = ((area - 24. + 7.) / cols as f32 - 21.).floor().min(240.);
@@ -975,7 +1306,7 @@ impl Desk {
                     .text_right()
                     .w(px(75.)),
                 )
-                .child(label("收藏", 12., MUTED).text_center().w(px(32.)));
+                .child(label("操作", 12., MUTED).text_center().w(px(64.)));
             let list = uniform_list(
                 "resources",
                 count,

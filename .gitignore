@@ -31,3 +31,8 @@ library.tmp
 *.db
 *.db-*
 *.dpapi
+
+# Private profile backups and smart subscriptions
+*.tideport
+rules.json
+rules.tmp

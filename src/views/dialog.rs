@@ -3,6 +3,13 @@ use super::*;
 impl Desk {
     pub(super) fn modal_view(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let (title, hint, labels, ok): (&str, String, &[&str], &str) = match form {
+            Form::Palette => return self.palette(cx),
+            Form::Rule(idx) => return self.rule_dialog(*idx,cx),
+            Form::Media => ("连接 Jellyfin","只读同步电影和剧集，用于识别订阅中已入库的作品。密钥保存在系统凭据中，同一地址留空可沿用。".into(), &["服务器地址","API 密钥"],"连接并同步"),
+            Form::Password if self.adult == AdultAccess::Setup => ("设置访问密码","每次启动首次进入 18+ 时验证。".into(),&["新密码","确认新密码"],"设置密码"),
+            Form::Password => ("修改访问密码","修改后将重新锁定 18+ 分类。".into(),&["当前密码","新密码","确认新密码"],"保存"),
+            Form::Backup(false) => ("导出加密备份","包含站点密钥、下载器、归档及图片。请妥善保管备份密码，遗忘后无法恢复。".into(),&["备份密码","确认备份密码"],"选择保存位置"),
+            Form::Backup(true) => ("恢复加密备份","选择有效的备份后将替换当前数据并退出。恢复前会在本机保留一份使用相同备份密码加密的回退副本。".into(),&["备份密码"],"选择备份并恢复"),
             Form::Adult if self.adult == AdultAccess::Setup => (
                 "设置 18+ 访问密码",
                 "密码仅在本机生效，长度和字符类型不限。以后每次启动汐港，首次进入此分类时需要验证。".into(),
@@ -15,20 +22,9 @@ impl Desk {
                 &["密码"],
                 "解锁",
             ),
-            Form::Qb => (
-                "连接 qBittorrent",
-                "填写 NAS 的 WebUI 地址。HTTP 仅用于可信局域网，建议优先使用 HTTPS。".into(),
-                &[
-                    "WebUI 地址",
-                    "用户名",
-                    if self.settings.qb.is_some() {
-                        "密码 · 同一地址和用户留空沿用原密码"
-                    } else {
-                        "密码"
-                    },
-                ],
-                "测试并保存",
-            ),
+            Form::Qb | Form::NewQb | Form::Send(_) | Form::Local(_) | Form::Batch(_) => {
+                return self.nas_dialog(form, cx);
+            }
             Form::Feed(idx) => (
                 if idx.is_some() {
                     "编辑订阅"
@@ -38,21 +34,6 @@ impl Desk {
                 "应用启动时同步一次，定时刷新在应用运行期间生效。".into(),
                 &["订阅名称", "RSS 地址"],
                 "验证并保存",
-            ),
-            Form::Send(item) => (
-                "发送到 NAS",
-                item.title.clone(),
-                &["保存路径 · 使用 qB 可见的目录", "qB 分类（可选）", "标签"],
-                "确认发送",
-            ),
-            Form::Local(path) => (
-                "添加本地种子",
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                &["保存路径 · 使用 qB 可见的目录", "qB 分类（可选）", "标签"],
-                "确认发送",
             ),
             Form::Forget(Some(i)) => (
                 "移除订阅",
@@ -64,10 +45,10 @@ impl Desk {
                 "确认移除",
             ),
             Form::Forget(None) => (
-                "断开下载器",
-                "将从本机移除 qB 登录信息。NAS 上的下载和做种将继续运行。".into(),
+                "移除下载器",
+                format!("移除「{}」的登录信息和分类分流设置，NAS 上的下载和做种将继续运行。", self.settings.qb.as_ref().map_or("", |e| &e.name)),
                 &[],
-                "确认断开",
+                "确认移除",
             ),
         };
         let mut card = col()
@@ -95,36 +76,13 @@ impl Desk {
                 .tab_index(idx as isize + 1)
                 .disabled(self.busy)
                 .h(px(36.));
-            let reveal =
-                matches!(form, Form::Qb) && idx == 2 || matches!(form, Form::Feed(_)) && idx == 1;
+            let reveal = matches!(form, Form::Feed(_)) && idx == 1;
             card = card.child(
                 col()
                     .gap(px(7.))
                     .child(bold(name.to_string(), 13., SUB))
                     .child(if reveal { input.mask_toggle() } else { input }),
             )
-        }
-        if let Form::Send(item) = form {
-            card = card.child(
-                label(
-                    format!(
-                        "成功新增任务后，记住「{}」的保存路径。清空路径可恢复 qB 默认目录。",
-                        item.kind
-                    ),
-                    12.,
-                    SUB,
-                )
-                .line_height(px(18.)),
-            );
-        } else if matches!(form, Form::Local(_)) {
-            card = card.child(
-                label(
-                    "填写 qB 分类后可按分类记住路径，清空路径可恢复默认目录。",
-                    12.,
-                    SUB,
-                )
-                .line_height(px(18.)),
-            );
         }
         if let Form::Feed(idx) = form {
             let mut intervals = row().gap(px(5.));
@@ -192,7 +150,7 @@ impl Desk {
                         })),
                 );
         }
-        if matches!(form, Form::Qb | Form::Feed(_)) {
+        if matches!(form, Form::Feed(_)) {
             card = card.child(row().gap(px(6.)).child(ic("lock", 14., MUTED)).child(label(
                 if cfg!(windows) {
                     "连接信息由 Windows 当前用户加密保护"
@@ -208,23 +166,16 @@ impl Desk {
         }
         let mut footer = row().w_full().gap(px(10.));
         if !self.busy
-            && (matches!(form, Form::Feed(Some(_)))
-                || matches!(form, Form::Qb) && self.settings.qb.is_some())
+            && let Form::Feed(Some(idx)) = form
         {
-            let n = if let Form::Feed(n) = form { *n } else { None };
+            let idx = *idx;
             footer = footer.child(
-                label(
-                    if n.is_some() {
-                        "移除订阅"
-                    } else {
-                        "断开连接"
-                    },
-                    13.,
-                    RED,
-                )
-                .id("forget")
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, w, cx| app.open(Form::Forget(n), w, cx))),
+                label("移除订阅", 13., RED)
+                    .id("forget")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |app, _, w, cx| app.open(Form::Forget(Some(idx)), w, cx)),
+                    ),
             )
         }
         card = card.child(
