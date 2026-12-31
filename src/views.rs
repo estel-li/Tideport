@@ -6,7 +6,7 @@ mod resources;
 use crate::{
     app::*,
     display::{age, bytes},
-    feed::{Item, KINDS},
+    feed::{ADULT, Item, KINDS},
     qb::{Task as Download, TaskFilter},
 };
 use chrono::Utc;
@@ -151,21 +151,14 @@ impl Desk {
         let task_labels = TaskFilter::TABS.map(|(_, label)| label);
         let kinds: &[&str] = if tasks { &task_labels } else { &KINDS };
         let mut bar = row().flex_wrap().gap(px(3.)).flex_1().min_w_0();
-        for (idx, title) in kinds.iter().enumerate() {
+        for (idx, &title) in kinds.iter().enumerate() {
+            let kind = (idx != 0).then_some(title);
             let active = if tasks {
                 TaskFilter::TABS[idx].0 == self.task_filter
             } else {
-                idx == self.filter
+                kind == self.filter
             };
-            if !tasks
-                && idx > 0
-                && !active
-                && !self.items.iter().any(|i| {
-                    i.kind == *title && !matches!(&self.page,Page::Site(site) if *site!=i.source)
-                })
-                && !(self.page == Page::Stars
-                    && self.library.stars.values().any(|i| i.kind == *title))
-            {
+            if !tasks && idx > 0 && !active && !self.has_kind(title) {
                 continue;
             }
             bar = bar.child(
@@ -178,24 +171,25 @@ impl Desk {
                     .rounded(px(7.))
                     .when(active, |v| v.bg(rgb(0xe6f0ff)))
                     .when(!active, |v| v.hover(|s| s.bg(rgb(HOVER))))
+                    .when(title == ADULT && self.adult != AdultAccess::Unlocked, |v| {
+                        v.gap(px(4.)).child(ic("lock", 13., SUB))
+                    })
                     .child(
-                        label(*title, 13., if active { BLUE } else { SUB }).font_weight(
-                            if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            },
-                        ),
+                        label(title, 13., if active { BLUE } else { SUB }).font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        }),
                     )
                     .on_click(cx.listener(move |app, _, w, cx| {
                         if tasks {
-                            app.task_filter = TaskFilter::TABS[idx].0
+                            app.task_filter = TaskFilter::TABS[idx].0;
+                            app.focus.focus(w);
+                            app.reset_view(cx);
+                            cx.notify()
                         } else {
-                            app.filter = idx
+                            app.select_kind(kind, w, cx)
                         }
-                        app.focus.focus(w);
-                        app.reset_view(cx);
-                        cx.notify()
                     })),
             );
         }

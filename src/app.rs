@@ -1,6 +1,6 @@
 use crate::{
     archive::{Archive, Delta, Snapshot},
-    feed::{self, Item, KINDS},
+    feed::{self, ADULT, Item},
     qb::{Qb, Task as Download, TaskFilter},
     store::{Endpoint, Feed, Library, Settings},
 };
@@ -21,13 +21,40 @@ pub enum Page {
     Site(String),
     Tasks,
 }
+impl Page {
+    pub fn search_hint(&self) -> &'static str {
+        if *self == Self::Tasks {
+            "搜索任务、分类或目录"
+        } else {
+            "搜索资源、站点或格式"
+        }
+    }
+}
 #[derive(Clone)]
 pub enum Form {
+    Adult,
     Feed(Option<usize>),
     Qb,
     Send(Box<Item>),
     Local(PathBuf),
     Forget(Option<usize>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum AdultAccess {
+    Setup,
+    Locked,
+    Unlocked,
+}
+
+impl AdultAccess {
+    fn allows(self, filter: Option<&str>, kind: &str) -> bool {
+        match filter {
+            None => kind != ADULT,
+            Some(ADULT) => self == Self::Unlocked && kind == ADULT,
+            Some(selected) => selected == kind,
+        }
+    }
 }
 
 pub struct Desk {
@@ -43,13 +70,14 @@ pub struct Desk {
     pub items: Vec<Arc<Item>>,
     pub visible: Vec<Arc<Item>>,
     pub selected: String,
-    pub filter: usize,
+    pub filter: Option<&'static str>,
+    pub adult: AdultAccess,
     pub order: usize,
     pub scroll: UniformListScrollHandle,
     pub modal: Option<Form>,
     pub fields: Vec<Entity<InputState>>,
     suggested_path: String,
-    category_listener: Option<Subscription>,
+    form_listeners: Vec<Subscription>,
     pub busy: bool,
     pub restore_focus: bool,
     pub notice: Option<(String, bool)>,
@@ -89,7 +117,7 @@ pub(crate) fn background<T: Send + 'static>(
 
 impl Desk {
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索资源、站点或格式"));
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder(Page::All.search_hint()));
         cx.subscribe(&search, |app: &mut Self, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 app.reset_view(cx);
@@ -122,13 +150,14 @@ impl Desk {
             items: vec![],
             visible: vec![],
             selected: String::new(),
-            filter: 0,
+            filter: None,
+            adult: AdultAccess::Locked,
             order: 0,
             scroll: UniformListScrollHandle::new(),
             modal: None,
             fields: vec![],
             suggested_path: String::new(),
-            category_listener: None,
+            form_listeners: vec![],
             busy: false,
             restore_focus: false,
             locked: error.is_some(),
@@ -188,19 +217,25 @@ impl Desk {
             cx,
             move || -> Result<_> {
                 let db = Archive::open()?;
+                let adult = if db.adult_password_set()? {
+                    AdultAccess::Locked
+                } else {
+                    AdultAccess::Setup
+                };
                 let mut history = Vec::new();
                 for f in &mut feeds {
                     db.identify(f, false)?;
                     history.push(db.restore(f)?);
                 }
                 let keys = db.poster_keys()?;
-                Ok((db, feeds, history, keys))
+                Ok((db, feeds, history, keys, adult))
             },
             |app, res, cx| {
                 app.restoring = false;
                 match res {
-                    Ok((db, feeds, history, keys)) => {
+                    Ok((db, feeds, history, keys, adult)) => {
                         app.archive = Some(db);
+                        app.adult = adult;
                         app.covers.stored = keys;
                         for (f, snapshot) in feeds.iter().zip(history) {
                             app.restore_feed(&f.label, snapshot);
@@ -258,13 +293,10 @@ impl Desk {
             if self.page == Page::Stars && !self.library.stars.contains_key(&i.id) {
                 return false;
             }
-            if self.filter == 0 && i.kind == "18+" {
+            if !self.adult.allows(self.filter, &i.kind) {
                 return false;
             }
             if self.only_4k && i.quality() != "4K" {
-                return false;
-            }
-            if self.filter > 0 && i.kind != KINDS[self.filter] {
                 return false;
             }
             if query.trim().is_empty() {
@@ -327,16 +359,27 @@ impl Desk {
         self.active_task.clear();
         self.rebuild(cx);
     }
+    pub fn select_kind(
+        &mut self,
+        kind: Option<&'static str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if kind == Some(ADULT) && self.adult != AdultAccess::Unlocked {
+            self.open(Form::Adult, w, cx);
+            return;
+        }
+        self.filter = kind;
+        self.focus.focus(w);
+        self.reset_view(cx);
+        cx.notify();
+    }
     pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
-        self.filter = 0;
+        self.filter = None;
         self.only_4k = false;
         self.task_filter = TaskFilter::All;
-        let hint = if self.page == Page::Tasks {
-            "搜索任务、分类或目录"
-        } else {
-            "搜索资源、站点或格式"
-        };
+        let hint = self.page.search_hint();
         self.search.update(cx, |input, cx| {
             input.set_placeholder(hint, w, cx);
             input.set_value("", w, cx)
@@ -638,7 +681,7 @@ impl Desk {
         if self.busy || self.enlarged.is_some() {
             return;
         }
-        if matches!(form, Form::Feed(_)) && self.archive.is_none() {
+        if matches!(form, Form::Feed(_) | Form::Adult) && self.archive.is_none() {
             self.flash(
                 if self.restoring {
                     "正在读取本机归档，请稍后重试"
@@ -656,7 +699,8 @@ impl Desk {
             return;
         }
         self.error = None;
-        self.category_listener = None;
+        self.restore_focus = false;
+        self.form_listeners.clear();
         let kind = match &form {
             Form::Send(i) => i.kind.clone(),
             _ => String::new(),
@@ -671,6 +715,14 @@ impl Desk {
             }));
         };
         match &form {
+            Form::Adult => {
+                if self.adult == AdultAccess::Setup {
+                    field("设置本机访问密码", "", true);
+                    field("再次输入密码", "", true);
+                } else {
+                    field("输入本机访问密码", "", true);
+                }
+            }
             Form::Feed(n) => {
                 let old = n.and_then(|i| self.settings.feeds.get(i));
                 self.draft_minutes = old.map_or(15, |f| f.minutes);
@@ -704,9 +756,25 @@ impl Desk {
             }
             Form::Forget(_) => {}
         }
-        if matches!(&form, Form::Send(_) | Form::Local(_)) {
+        if matches!(&form, Form::Adult) {
+            for (idx, input) in inputs.iter().enumerate() {
+                self.form_listeners.push(cx.subscribe_in(
+                    input,
+                    w,
+                    move |app, _, ev: &InputEvent, w, cx| {
+                        if matches!(ev, InputEvent::PressEnter { .. }) && !app.busy {
+                            if let Some(next) = app.fields.get(idx + 1) {
+                                next.update(cx, |input, cx| input.focus(w, cx));
+                            } else {
+                                app.submit(w, cx);
+                            }
+                        }
+                    },
+                ));
+            }
+        } else if matches!(&form, Form::Send(_) | Form::Local(_)) {
             let path = inputs[0].clone();
-            self.category_listener = Some(cx.subscribe_in(
+            self.form_listeners.push(cx.subscribe_in(
                 &inputs[1],
                 w,
                 move |app, category, ev: &InputEvent, w, cx| {
@@ -757,12 +825,59 @@ impl Desk {
         cx.notify()
     }
     pub fn hide(&mut self) {
-        self.category_listener = None;
+        self.form_listeners.clear();
         self.suggested_path.clear();
         self.fields.clear();
         self.modal = None;
         self.error = None;
         self.restore_focus = true;
+    }
+    fn submit_adult(&mut self, values: &[SharedString], w: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = self.archive.clone() else {
+            self.error = Some("无法读取本机归档".into());
+            return;
+        };
+        let password = values[0].clone();
+        let setup = self.adult == AdultAccess::Setup;
+        if password.is_empty() {
+            self.error = Some("请输入密码".into());
+            return;
+        }
+        if setup && values.get(1) != Some(&password) {
+            self.error = Some("两次输入的密码不一致".into());
+            return;
+        }
+        self.busy = true;
+        let worker = cx.background_executor().spawn(async move {
+            if setup {
+                db.set_adult_password(&password).map(|_| true)
+            } else {
+                db.verify_adult_password(&password)
+            }
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update_in(cx, |app, w, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.adult = AdultAccess::Unlocked;
+                        app.hide();
+                        app.select_kind(Some(ADULT), w, cx);
+                    }
+                    Ok(false) => {
+                        app.error = Some("密码不正确，请重新输入".into());
+                        app.fields[0].update(cx, |input, cx| {
+                            input.set_value("", w, cx);
+                            input.focus(w, cx);
+                        });
+                    }
+                    Err(_) => app.error = Some("无法读写本机密码，请重启后重试".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn save_settings(&mut self, candidate: Settings) -> bool {
         if let Err(e) = candidate.save() {
@@ -779,17 +894,14 @@ impl Desk {
         let Some(form) = self.modal.clone() else {
             return;
         };
-        let values: Vec<_> = self
-            .fields
-            .iter()
-            .map(|i| i.read(cx).value().to_string())
-            .collect();
-        let val = |i: usize| values[i].trim().to_owned();
-        let mut settings = self.settings.clone();
         self.error = None;
         self.notice = None;
         cx.notify();
+        let values: Vec<_> = self.fields.iter().map(|i| i.read(cx).value()).collect();
+        let val = |i: usize| values[i].trim().to_owned();
+        let mut settings = self.settings.clone();
         match form {
+            Form::Adult => self.submit_adult(&values, w, cx),
             Form::Forget(n) => {
                 if let Some(idx) = n {
                     let old = settings.feeds.remove(idx);
@@ -874,7 +986,7 @@ impl Desk {
                 self.busy = true;
                 self.search.update(cx, |v, cx| {
                     v.set_value("", w, cx);
-                    v.set_placeholder("搜索资源、站点或格式", w, cx)
+                    v.set_placeholder(Page::All.search_hint(), w, cx)
                 });
                 let rename = old.as_ref().is_some_and(|o| o.url == f.url);
                 let same_archive = old
@@ -922,7 +1034,7 @@ impl Desk {
                                 }
                                 app.restore_feed(&site, snapshot);
                                 app.page = Page::Site(site.clone());
-                                app.filter = 0;
+                                app.filter = None;
                                 app.only_4k = false;
                                 app.hide();
                                 app.reset_view(cx);
@@ -945,7 +1057,7 @@ impl Desk {
                 let mut target = Endpoint {
                     base: val(0),
                     user: val(1),
-                    pass: values[2].clone(),
+                    pass: values[2].to_string(),
                 };
                 if target.pass.is_empty()
                     && let Some(old) = &self.settings.qb
@@ -977,7 +1089,7 @@ impl Desk {
                     },
                 )
             }
-            send => {
+            send @ (Form::Send(_) | Form::Local(_)) => {
                 let Some(q) = self.qb.clone() else {
                     self.error = Some("下载器已断开，请重新连接".into());
                     return;
@@ -1069,5 +1181,29 @@ fn payload(send: Form) -> Result<Vec<u8>> {
             Ok(std::fs::read(path)?)
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ADULT, AdultAccess};
+
+    #[test]
+    fn adult_items_need_both_an_unlocked_session_and_their_own_tab() {
+        for access in [
+            AdultAccess::Setup,
+            AdultAccess::Locked,
+            AdultAccess::Unlocked,
+        ] {
+            assert!(access.allows(None, "电影"));
+            assert!(!access.allows(None, ADULT));
+            assert!(access.allows(Some("电影"), "电影"));
+            assert!(!access.allows(Some("电影"), ADULT));
+            assert!(!access.allows(Some(ADULT), "电影"));
+            assert_eq!(
+                access.allows(Some(ADULT), ADULT),
+                access == AdultAccess::Unlocked
+            );
+        }
     }
 }

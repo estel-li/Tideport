@@ -59,6 +59,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/windows | Out-Null
           Copy-Item target/release/tideport.exe dist/windows/Tideport.exe
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $exeVersion = (Get-Item dist/windows/Tideport.exe).VersionInfo.ProductVersion
+          if ($exeVersion -ne $version) { throw "Expected Tideport $version, found $exeVersion" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Version $version does not match $env:GITHUB_REF_NAME"
+          }
           Copy-Item LICENSE, README.md, CONTRIBUTING.md dist/windows/
           Copy-Item -Recurse docs dist/windows/
           New-Item -ItemType Directory -Force dist/windows/assets | Out-Null

@@ -30,6 +30,8 @@ xcrun metal -v
 
 [Windows 工作流](.github/workflows/windows.yml) 在推送至 `main`、推送 `v*` 标签或手动触发时使用 Windows runner 编译。工作流包含离线测试，成功后上传可解压运行的程序包。macOS 应用在本机编译。
 
+测试开发版本时，登录 GitHub，在 [Windows x64 构建记录](https://github.com/estel-li/Tideport/actions/workflows/windows.yml) 中打开对应的成功运行，从 **Artifacts** 下载 `Tideport-windows-x64`，解压后运行 `Tideport.exe`。构建产物保留 30 天。正式版请从 [GitHub Releases](https://github.com/estel-li/Tideport/releases/latest) 下载。
+
 本地 Windows 构建需要 Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK 和 Rust MSVC 工具链。在仓库根目录使用 PowerShell 执行以下命令。
 
 ```powershell
@@ -69,4 +71,4 @@ cargo test --locked
 
 ## 反馈问题
 
-请说明 macOS、汐港和 qBittorrent 版本，以及复现步骤、预期表现与实际结果。涉及订阅格式时，提供最小化的虚构 XML 片段即可。公开之前请检查截图、日志和附件，去除个人订阅地址、Cookie、passkey、用户编号、内网地址和真实种子文件。
+请说明操作系统、汐港和 qBittorrent 版本，以及复现步骤、预期表现与实际结果。涉及订阅格式时，提供最小化的虚构 XML 片段即可。公开之前请检查截图、日志和附件，去除个人订阅地址、Cookie、passkey、用户编号、内网地址和真实种子文件。

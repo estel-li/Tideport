@@ -5,8 +5,8 @@
 <key>CFBundleName</key><string>汐港</string>
 <key>CFBundleDisplayName</key><string>汐港 Tideport</string>
 <key>CFBundleExecutable</key><string>tideport</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>汐港需要连接你指定的 NAS，发送种子并显示下载进度。</string>

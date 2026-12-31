@@ -1,13 +1,15 @@
 use crate::store::Feed;
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use reqwest::{blocking::Client, redirect::Policy};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read, time::Duration};
+use std::{io::Read, sync::LazyLock, time::Duration};
 use url::Url;
 
+pub const ADULT: &str = "18+";
 pub const KINDS: [&str; 13] = [
     "全部",
     "电影",
@@ -21,7 +23,7 @@ pub const KINDS: [&str; 13] = [
     "游戏",
     "软件",
     "其他",
-    "18+",
+    ADULT,
 ];
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Item {
@@ -43,6 +45,22 @@ pub struct Item {
 }
 
 impl Item {
+    // Older archives and offline favorites retain the publisher's category
+    // in release, or the source label when there was no category.
+    pub fn normalize_kind(&mut self) {
+        let original = if self.meta.original.is_empty() {
+            &self.title
+        } else {
+            &self.meta.original
+        };
+        if self.kind != ADULT
+            && ((self.release != self.source && adult_category(&self.release))
+                || adult_category(title_category(original)))
+        {
+            self.kind = ADULT.into();
+        }
+    }
+
     pub fn quality(&self) -> &'static str {
         if self.meta.original.is_empty() && !self.id.starts_with("demo-") {
             return crate::display::quality(&self.title);
@@ -146,18 +164,63 @@ pub fn samples() -> Vec<Item> {
     .collect()
 }
 
+fn adult_category(category: &str) -> bool {
+    // Match AV as a category token, never inside codec names like AV1 or AVC.
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)adult|成人|xxx|18[+＋]|色情|[有無无][碼码]|(?:^|[^a-z0-9])(?:av|jav|nsfw|r-?18|porn|pornography)(?:$|[^a-z0-9])",
+        ).unwrap()
+    });
+    MARKER.is_match(category)
+}
+
+fn title_category(title: &str) -> &str {
+    title
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map(|(category, _)| category.trim())
+        .filter(|category| category.len() < 50)
+        .unwrap_or_default()
+}
+
+fn publisher_category<'a>(node: Node<'a, '_>, title: &'a str) -> &'a str {
+    // Keep the first ordinary category, but check every explicit marker.
+    let mut first = None;
+    for n in node.children().filter(Node::is_element) {
+        if n.tag_name().name().eq_ignore_ascii_case("category") {
+            for value in [n.text(), n.attribute("term"), n.attribute("label")]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if adult_category(value) {
+                    return value;
+                }
+                first.get_or_insert(value);
+            }
+        } else if n.tag_name().name() == "attr"
+            && n.attribute("name") == Some("category")
+            && let Some(value) = n.attribute("value").map(str::trim)
+            && adult_category(value)
+        {
+            return value;
+        }
+    }
+    let prefix = title_category(title);
+    if adult_category(prefix) {
+        prefix
+    } else {
+        first.unwrap_or(prefix)
+    }
+}
+
 fn classify(category: &str, title: &str) -> usize {
-    let cat = category.to_lowercase();
-    let title = title.to_lowercase();
-    if cat.starts_with("av(")
-        || cat.starts_with("av/")
-        || cat.contains("adult")
-        || cat.contains("成人")
-        || cat.contains("xxx")
-        || cat.contains("18+")
-    {
+    if adult_category(category) {
         return 12;
     }
+    let cat = category.to_lowercase();
+    let title = title.to_lowercase();
     let patterns: [(usize, &[&str]); 10] = [
         (7, &["sports", "体育", "體育", "运动赛事"]),
         (6, &["综艺", "綜藝", "variety", "tv shows"]),
@@ -323,8 +386,8 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
         "没有识别到 RSS 或 Atom 订阅"
     );
     let base = Url::parse(&feed.url).map_err(|_| anyhow!("订阅地址无效"))?;
-    let mut items = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
     let mut count = 0;
     for node in doc
         .descendants()
@@ -402,24 +465,7 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
                     .map(|v| v.timestamp())
             })
             .unwrap_or(0);
-        let raw_kind = if !field("category").is_empty() {
-            field("category")
-        } else {
-            node.children()
-                .find(|n| n.tag_name().name() == "category")
-                .and_then(|n| n.attribute("term"))
-                .unwrap_or("")
-        };
-        let inferred = title
-            .strip_prefix('[')
-            .and_then(|s| s.split_once(']'))
-            .map(|(c, _)| c)
-            .unwrap_or_default();
-        let raw_kind = if raw_kind.is_empty() && inferred.len() < 50 {
-            inferred
-        } else {
-            raw_kind
-        };
+        let raw_kind = publisher_category(node, title);
         let k = classify(raw_kind, title);
         let seeds = [field("seeders"), attr("seeders"), field("seeds")]
             .iter()
@@ -443,9 +489,14 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
                 feed.scope()
             ))
         );
-        if !seen.insert(id.clone()) {
+        if let Some(&index) = seen.get(&id) {
+            // Every copy of the same GUID must honor the most restrictive label.
+            if KINDS[k] == ADULT {
+                items[index].kind = ADULT.into();
+            }
             continue;
         }
+        seen.insert(id.clone(), items.len());
         let release = if raw_kind.is_empty() {
             feed.label.clone()
         } else {
@@ -615,6 +666,17 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_guid_keeps_adult_marker_in_either_order() {
+        let a = "<item><guid>1</guid><title>A</title><category>Movie</category></item>";
+        let b = "<item><guid>1</guid><title>B</title><category>18+</category></item>";
+        for pair in [format!("{a}{b}"), format!("{b}{a}")] {
+            let items = parse(&format!("<rss><channel>{pair}</channel></rss>"), &source()).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, ADULT);
+        }
+    }
+
+    #[test]
     fn fallback_and_duplication() {
         let item = "<item><title>ABC.S02 [2.5 GiB]</title><link>https://example.org/download.php?id=2</link></item>";
         let items = parse(
@@ -735,6 +797,69 @@ mod regressions {
             assert_eq!(KINDS[classify(raw, "Film 2022 S01 BluRay FLAC")], label);
         }
     }
+
+    #[test]
+    fn explicit_adult_categories_take_precedence_across_feed_formats() {
+        let feed = Feed {
+            label: "test".into(),
+            url: "https://rss.m-team.cc/fixture".into(),
+            ..Default::default()
+        };
+        let rss = r#"<rss xmlns:t="urn:torznab"><channel>
+            <item><title>One</title><category>Movie/HD</category><category>AV（無碼）/HD</category></item>
+            <item><title>Two</title><category>Anime</category><t:attr name="category" value="JAV"/></item>
+            <item><title>[AV - HD] Three</title><category>Other</category></item>
+        </channel></rss>"#;
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+            <entry><title>Four</title><category term="misc" label="R-18"/></entry>
+            <entry><title>Five</title><category term="Movie"/><category term="NSFW"/></entry>
+        </feed>"#;
+        for (xml, count) in [(rss, 3), (atom, 2)] {
+            let items = parse(xml, &feed).unwrap();
+            assert_eq!(items.len(), count);
+            assert!(items.iter().all(|i| i.kind == ADULT));
+        }
+    }
+
+    #[test]
+    fn ordinary_titles_and_codecs_are_not_adult_markers() {
+        let feed = Feed {
+            label: "test".into(),
+            url: "https://example.org/rss".into(),
+            ..Default::default()
+        };
+        let rss = r#"<rss><channel>
+            <item><title>[AV1] xXx (2002) 18+ BluRay</title><category>Movie/AVC</category><category>Music</category></item>
+            <item><title>[Movie/HD] Adult Education</title></item>
+        </channel></rss>"#;
+        let items = parse(rss, &feed).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.kind == "电影"));
+        assert_eq!(items[0].release, "Movie/AVC");
+    }
+
+    #[test]
+    fn legacy_kind_only_upgrades_on_preserved_category_evidence() {
+        let mut item = Item {
+            kind: "其他".into(),
+            source: "18+".into(),
+            release: "18+".into(),
+            ..Default::default()
+        };
+        item.normalize_kind();
+        assert_eq!(item.kind, "其他");
+        item.release = "AV".into();
+        item.normalize_kind();
+        assert_eq!(item.kind, ADULT);
+        item.release = "Movie".into();
+        item.normalize_kind();
+        assert_eq!(item.kind, ADULT);
+        item.kind = "电影".into();
+        std::sync::Arc::make_mut(&mut item.meta).original = "[无码/HD] Example".into();
+        item.normalize_kind();
+        assert_eq!(item.kind, ADULT);
+    }
+
     #[test]
     fn same_identity_and_no_credential_in_favorites() {
         let feed = Feed {

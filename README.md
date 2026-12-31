@@ -23,13 +23,27 @@ Tideport is a native desktop app for macOS and Windows. Browse private tracker R
 
 应用直接连接 qBittorrent WebUI。NAS 无需安装额外服务，电脑也无需挂载 NAS 共享目录。
 
-## Windows x64
+## 下载与安装
 
-在 [Windows x64 构建记录](https://github.com/estel-li/Tideport/actions/workflows/windows.yml) 中打开最近一次成功运行，从 **Artifacts** 下载 `Tideport-windows-x64`。解压后启动 `Tideport.exe`。下载 GitHub Actions 产物需要登录 GitHub，产物保留 30 天。
+从 [GitHub Releases](https://github.com/estel-li/Tideport/releases/latest) 下载适合你电脑的 v0.4.1 压缩包和校验文件 `SHA256SUMS.txt`。
 
-## macOS 本机编译
+| 平台 | 压缩包 | 安装方式 |
+| --- | --- | --- |
+| macOS · Apple Silicon | `Tideport-0.4.1-macos-arm64.zip` | 解压后将 `Tideport.app` 拖入「应用程序」。采用本机临时签名（ad hoc），未经 Apple 公证。 |
+| Windows x64 | `Tideport-0.4.1-windows-x64.zip` | 免安装，解压后运行 `Tideport.exe`。程序未签名。 |
 
-已在 Apple Silicon Mac 上编译。需要 [Rust stable](https://www.rust-lang.org/tools/install)、完整的 [Xcode](https://developer.apple.com/xcode/) 和 Metal Toolchain。首次使用 Xcode 时，请先打开它并完成组件安装。
+解压前可在下载目录运行以下命令，核对压缩包的 SHA-256 值。如果与 `SHA256SUMS.txt` 中对应的值不一致，请勿运行程序。
+
+| 平台 | 校验命令 |
+| --- | --- |
+| macOS 终端 | `shasum -a 256 Tideport-0.4.1-macos-arm64.zip` |
+| Windows PowerShell | `(Get-FileHash .\Tideport-0.4.1-windows-x64.zip -Algorithm SHA256).Hash` |
+
+### 从源码构建
+
+Windows 本机构建和 GitHub Actions 下载步骤见[参与开发](CONTRIBUTING.md#windows-x64)。
+
+在 Apple Silicon Mac 上编译需要 [Rust stable](https://www.rust-lang.org/tools/install)、完整的 [Xcode](https://developer.apple.com/xcode/) 和 Metal Toolchain。首次使用 Xcode 时，请先打开它并完成组件安装。
 
 ```sh
 git clone https://github.com/estel-li/Tideport.git
@@ -45,6 +59,8 @@ cd Tideport
 2. **添加订阅**　点「添加订阅」，填入站点生成的个人 HTTPS RSS 地址。验证成功后，示例将自动隐藏。
 3. **连接 NAS**　点「下载器设置」，填写 qBittorrent WebUI 根地址和登录信息，点「测试并保存」。
 4. **发送下载**　选中资源并点「发送到 NAS」。如果 qBittorrent 运行在 Docker 中，填写容器内可见的保存目录。
+
+「全部」分类始终排除「18+」条目，搜索、单个站点和「我的收藏」也遵循此规则。首次进入「18+」时需设置并确认密码。以后每次启动只需验证一次，解锁后仍需切换到「18+」才能查看。详见[分类与密码](docs/guide.md#分类与密码)。
 
 > [!IMPORTANT]
 > 个人 RSS 地址和种子文件可能包含账户密钥。提交 Issue 时，请移除真实链接、Cookie、账号信息和 NAS 地址。

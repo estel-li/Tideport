@@ -142,7 +142,11 @@ impl Library {
         if !path.exists() {
             return Ok(Self::default());
         }
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        let mut library: Self = serde_json::from_slice(&fs::read(path)?)?;
+        for item in library.stars.values_mut() {
+            item.normalize_kind();
+        }
+        Ok(library)
     }
     pub fn save(&self) -> Result<()> {
         write_private(&Self::path()?, &serde_json::to_vec(self)?)

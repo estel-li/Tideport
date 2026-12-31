@@ -690,14 +690,17 @@ impl Desk {
         );
         panel
     }
+    pub(super) fn has_kind(&self, kind: &str) -> bool {
+        match &self.page {
+            Page::Stars => self.library.stars.values().any(|i| i.kind == kind),
+            Page::Site(site) => self
+                .items
+                .iter()
+                .any(|i| i.kind == kind && i.source == *site),
+            _ => self.items.iter().any(|i| i.kind == kind),
+        }
+    }
     fn footer(&self, cx: &mut Context<Self>) -> Div {
-        let separated = self.filter == 0
-            && match self.page {
-                Page::Stars => self.library.stars.values().any(|i| i.kind == "18+"),
-                _ => self.items.iter().any(|i| {
-                    i.kind == "18+" && !matches!(&self.page,Page::Site(site) if *site!=i.source)
-                }),
-            };
         let fresh = if self.fresh.is_empty() {
             0
         } else {
@@ -721,9 +724,6 @@ impl Desk {
             .child(label(count, 12., SUB).flex_none())
             .when(fresh > 0, |s| {
                 s.child(label(format!("新增 {fresh}"), 12., BLUE).flex_none())
-            })
-            .when(separated, |s| {
-                s.child(label("·  18+ 单列", 11., MUTED).truncate())
             })
             .child(gap());
         if self.demo() {
@@ -790,21 +790,25 @@ impl Desk {
         let mut content = col().flex_1().min_w_0().h_full().child(self.filters(cx));
         let footer = self.footer(cx);
         if self.visible.is_empty() {
-            let (a, b) =
-                if !self.search.read(cx).value().is_empty() || self.filter != 0 || self.only_4k {
-                    ("没有匹配的资源", "换个关键词或调整筛选条件。")
-                } else if self.page == Page::Stars {
-                    (
-                        "还没有收藏",
-                        "点击资源详情右上角的书签，稍后可以回到这里查看。",
-                    )
-                } else if self.restoring {
-                    ("正在读取本地归档…", "请稍候。")
-                } else if self.schedule.active() {
-                    ("正在同步订阅…", "请稍候。")
-                } else {
-                    ("暂无资源", "请检查订阅源或重新刷新。")
-                };
+            let (a, b) = if !self.search.read(cx).value().is_empty()
+                || self.filter.is_some()
+                || self.only_4k
+            {
+                ("没有匹配的资源", "换个关键词或调整筛选条件。")
+            } else if self.has_kind(ADULT) {
+                ("当前分类暂无资源", "可切换到其他分类查看。")
+            } else if self.page == Page::Stars {
+                (
+                    "还没有收藏",
+                    "点击资源详情右上角的书签，稍后可以回到这里查看。",
+                )
+            } else if self.restoring {
+                ("正在读取本地归档…", "请稍候。")
+            } else if self.schedule.active() {
+                ("正在同步订阅…", "请稍候。")
+            } else {
+                ("暂无资源", "请检查订阅源或重新刷新。")
+            };
             return content.child(empty("collection", a, b)).child(footer);
         }
         let area = width - 204. - 314.;

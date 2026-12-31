@@ -1,1 +1,26 @@
+#include "tideport_version.h"
+
 1 ICON "assets/tideport.ico"
+
+1 VERSIONINFO
+ FILEVERSION TP_VERSION
+ PRODUCTVERSION TP_VERSION
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Tideport"
+            VALUE "FileVersion", TP_VERSION_TEXT
+            VALUE "OriginalFilename", "Tideport.exe"
+            VALUE "ProductName", "Tideport"
+            VALUE "ProductVersion", TP_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

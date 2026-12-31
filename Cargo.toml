@@ -1,6 +1,6 @@
 [package]
 name = "tideport"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Native desktop RSS browser and qBittorrent remote built with Rust and GPUI"
 license = "MIT"

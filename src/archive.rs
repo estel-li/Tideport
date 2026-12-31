@@ -1,10 +1,14 @@
 //! The feed window is a delta, not a list of deletions. SQLite owns the
 //! history. Connection settings and the archive key live in OS-protected storage.
 use crate::secrets::Secret;
-use crate::{feed::Item, store::Feed};
+use crate::{
+    feed::{ADULT, Item},
+    store::Feed,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    pbkdf2::{self, PBKDF2_HMAC_SHA256},
     rand::{SecureRandom, SystemRandom},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -13,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
+    num::NonZeroU32,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
@@ -41,6 +46,17 @@ CREATE TABLE IF NOT EXISTS posters(
     saved_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 PRAGMA user_version=1;";
+
+const PRIVACY_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS adult_password(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    salt BLOB NOT NULL CHECK(length(salt)=16),
+    verifier BLOB NOT NULL CHECK(length(verifier)=32)
+);
+PRAGMA user_version=2;";
+
+// The v2 verifier format is PBKDF2-HMAC-SHA256 with a per-installation salt.
+const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 
 #[derive(Clone)]
 pub struct Archive(Arc<Inner>);
@@ -90,6 +106,7 @@ impl Record {
     fn decode(bytes: &[u8], label: &str) -> Result<Item> {
         let mut row: Self = serde_json::from_slice(bytes)?;
         row.item.source = label.into();
+        row.item.normalize_kind();
         row.item.url = row.download;
         let meta = Arc::make_mut(&mut row.item.meta);
         meta.poster = row.poster;
@@ -145,10 +162,13 @@ impl Archive {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
         )?;
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 1, "归档由更新版本创建，请更新汐港");
-        if version == 0 {
+        ensure!(version <= 2, "归档由更新版本创建，请更新汐港");
+        if version < 2 {
             let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA)?;
+            if version == 0 {
+                tx.execute_batch(SCHEMA)?;
+            }
+            tx.execute_batch(PRIVACY_SCHEMA)?;
             tx.commit()?;
         }
         Ok(Self(Arc::new(Inner {
@@ -161,6 +181,46 @@ impl Archive {
             .conn
             .lock()
             .map_err(|_| anyhow!("本地数据库暂时不可用"))
+    }
+    pub fn adult_password_set(&self) -> Result<bool> {
+        Ok(self
+            .db()?
+            .query_row("SELECT EXISTS(SELECT 1 FROM adult_password)", [], |r| {
+                r.get(0)
+            })?)
+    }
+    pub fn set_adult_password(&self, password: &str) -> Result<()> {
+        ensure!(!password.is_empty(), "请输入密码");
+        let salt = random::<16>()?;
+        let mut verifier = [0; 32];
+        pbkdf2::derive(
+            PBKDF2_HMAC_SHA256,
+            ROUNDS,
+            &salt,
+            password.as_bytes(),
+            &mut verifier,
+        );
+        // Two instances may show setup at once. Never replace an existing password.
+        self.db()?.execute(
+            "INSERT INTO adult_password(id,salt,verifier) VALUES(1,?,?)",
+            params![salt, verifier],
+        )?;
+        Ok(())
+    }
+    pub fn verify_adult_password(&self, password: &str) -> Result<bool> {
+        let (salt, verifier): ([u8; 16], [u8; 32]) = self.db()?.query_row(
+            "SELECT salt,verifier FROM adult_password WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(pbkdf2::verify(
+            PBKDF2_HMAC_SHA256,
+            ROUNDS,
+            &salt,
+            password.as_bytes(),
+            &verifier,
+        )
+        .is_ok())
     }
     // Caller holds the DB mutex. Never replace a missing key for existing data.
     fn key(&self, db: &Connection) -> Result<&LessSafeKey> {
@@ -266,25 +326,32 @@ impl Archive {
                 if old.as_deref() == Some(&digest[..]) {
                     continue;
                 }
-                // Some feeds truncate the description on later refreshes.
-                // Do not attach the old gallery to an entirely new cover.
-                if old.is_some() && item.meta.gallery.is_empty() {
+                // A sparse refresh can omit both the classification and images.
+                // Keep an existing 18+ marker for the same source and GUID.
+                if old.is_some() {
                     let data = tx.query_row(
                         "SELECT payload FROM entries WHERE source=? AND id=?",
                         params![source, item.id],
                         |row| row.get(0),
                     )?;
                     let prev = self.decode_entry(&tx, &source, &item.id, &f.label, data)?;
-                    if !prev.meta.poster_key.is_empty()
+                    let keep_adult = prev.kind == ADULT && item.kind != ADULT;
+                    if keep_adult {
+                        item.kind = prev.kind;
+                    }
+                    let keep_gallery = item.meta.gallery.is_empty()
+                        && !prev.meta.poster_key.is_empty()
                         && (item.meta.poster_key.is_empty()
                             || (prev.meta.poster_key == item.meta.poster_key
-                                && !prev.meta.gallery.is_empty()))
-                    {
+                                && !prev.meta.gallery.is_empty()));
+                    if keep_gallery {
                         let m = Arc::make_mut(&mut item.meta);
                         m.poster.clone_from(&prev.meta.poster);
                         m.poster_key.clone_from(&prev.meta.poster_key);
                         m.gallery.clone_from(&prev.meta.gallery);
                         m.station_image = prev.meta.station_image;
+                    }
+                    if keep_adult || keep_gallery {
                         bytes = Record::encode(&item)?;
                         digest = Sha256::digest(&bytes);
                         if old.as_deref() == Some(&digest[..]) {
@@ -368,6 +435,73 @@ mod tests {
         </item></channel></rss>"#
         );
         feed::parse(&s, f).unwrap().remove(0)
+    }
+
+    #[test]
+    fn password_migration_keeps_data_and_rejects_replacement() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v1.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute("INSERT INTO posters VALUES('cover',x'0102',1)", [])
+            .unwrap();
+        drop(old);
+        let db = Archive::at(&path).unwrap();
+        assert_eq!(db.poster("cover").unwrap().unwrap(), [1, 2]);
+        assert!(!db.adult_password_set().unwrap());
+        assert!(db.set_adult_password("").is_err());
+        assert!(db.verify_adult_password("any").is_err());
+        let password = "  空 格·!🧩 ";
+        db.set_adult_password(password).unwrap();
+        drop(db);
+        let db = Archive::at(&path).unwrap();
+        assert!(db.adult_password_set().unwrap());
+        assert!(db.set_adult_password("another").is_err());
+        assert!(!db.verify_adult_password(password.trim()).unwrap());
+        assert!(db.verify_adult_password(password).unwrap());
+        drop(db);
+        assert!(
+            !fs::read(path)
+                .unwrap()
+                .windows(password.len())
+                .any(|s| s == password.as_bytes())
+        );
+    }
+
+    #[test]
+    fn single_character_password_uses_fresh_random_salt() {
+        let dir = tempdir().unwrap();
+        let create = |file: &str| {
+            let db = Archive::at(&dir.path().join(file)).unwrap();
+            db.set_adult_password("7").unwrap();
+            assert!(db.verify_adult_password("7").unwrap());
+            let conn = db.db().unwrap();
+            conn.query_row("SELECT verifier FROM adult_password", [], |r| {
+                r.get::<_, [u8; 32]>(0)
+            })
+            .unwrap()
+        };
+        assert_ne!(create("one.sqlite3"), create("two.sqlite3"));
+    }
+
+    #[test]
+    fn sparse_refresh_does_not_move_restricted_posters_into_all() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        let db = test_db(&path);
+        let f = source();
+        let mut marked = item(&f, "a", "Example");
+        marked.kind = ADULT.into();
+        let key = marked.meta.poster_key.clone();
+        db.merge(&f, vec![marked], 1).unwrap();
+        let mut sparse = item(&f, "a", "Changed");
+        sparse.meta = Default::default();
+        let updated = db.merge(&f, vec![sparse.clone()], 2).unwrap();
+        assert_eq!(updated.changed[0].kind, ADULT);
+        assert_eq!(updated.changed[0].meta.poster_key, key);
+        assert!(db.merge(&f, vec![sparse], 3).unwrap().changed.is_empty());
+        drop(db);
+        assert_eq!(test_db(&path).restore(&f).unwrap().items[0].kind, ADULT);
     }
 
     #[test]

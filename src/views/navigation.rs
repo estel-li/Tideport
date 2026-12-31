@@ -71,14 +71,19 @@ impl Desk {
             .child(bold("资料库", 12., MUTED).px(px(24.)).pb(px(8.)));
         let mut group = col().gap(px(3.)).px(px(12.));
         for (idx, (title, icon, num, page)) in [
-            ("全部资源", "collection", self.items.len(), Page::All),
+            (
+                "全部资源",
+                "collection",
+                self.items.iter().filter(|i| i.kind != ADULT).count(),
+                Page::All,
+            ),
             (
                 "我的收藏",
                 "bookmark",
                 self.library
                     .stars
-                    .keys()
-                    .filter(|k| self.demo() || !k.starts_with("demo-"))
+                    .values()
+                    .filter(|i| i.kind != ADULT && (self.demo() || !i.id.starts_with("demo-")))
                     .count(),
                 Page::Stars,
             ),
@@ -364,14 +369,24 @@ impl Desk {
                     .border_color(rgb(LINE))
                     .bg(rgb(0xf8fafc))
                     .child(ic("icons/search.svg", 16., MUTED))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .focus_bordered(false)
-                                .cleanable(true),
-                        ),
-                    )
+                    // Keep Tab and Shift+Tab inside the modal. A disabled Input is
+                    // still a tab stop, so render the search field as text here.
+                    .child(div().flex_1().min_w_0().child(if self.modal.is_some() {
+                        let query = self.search.read(cx).value();
+                        if query.is_empty() {
+                            label(self.page.search_hint(), 14., MUTED)
+                        } else {
+                            label(query, 14., TEXT)
+                        }
+                        .truncate()
+                        .into_any_element()
+                    } else {
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .focus_bordered(false)
+                            .cleanable(true)
+                            .into_any_element()
+                    }))
                     .when(self.search.read(cx).value().is_empty(), |s| {
                         s.child(
                             label(if cfg!(windows) { "Ctrl K" } else { "⌘ K" }, 11., MUTED)

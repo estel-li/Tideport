@@ -3,6 +3,18 @@ use super::*;
 impl Desk {
     pub(super) fn modal_view(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let (title, hint, labels, ok): (&str, String, &[&str], &str) = match form {
+            Form::Adult if self.adult == AdultAccess::Setup => (
+                "设置 18+ 访问密码",
+                "密码仅在本机生效，长度和字符类型不限。以后每次启动汐港，首次进入此分类时需要验证。".into(),
+                &["新密码", "确认密码"],
+                "保存并进入",
+            ),
+            Form::Adult => (
+                "解锁 18+",
+                "输入访问密码。本次运行期间无需再次验证。".into(),
+                &["密码"],
+                "解锁",
+            ),
             Form::Qb => (
                 "连接 qBittorrent",
                 "填写 NAS 的 WebUI 地址。HTTP 仅用于可信局域网，建议优先使用 HTTPS。".into(),
@@ -68,7 +80,14 @@ impl Desk {
             .child(
                 col()
                     .gap(px(8.))
-                    .child(bold(title.to_owned(), 20., TEXT))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .when(matches!(form, Form::Adult), |v| {
+                                v.child(ic("lock", 20., BLUE))
+                            })
+                            .child(bold(title.to_owned(), 20., TEXT)),
+                    )
                     .child(label(hint, 13., SUB).line_height(px(20.)).line_clamp(3)),
             );
         for (idx, &name) in labels.iter().enumerate() {
@@ -76,13 +95,13 @@ impl Desk {
                 .tab_index(idx as isize + 1)
                 .disabled(self.busy)
                 .h(px(36.));
-            let secret =
+            let reveal =
                 matches!(form, Form::Qb) && idx == 2 || matches!(form, Form::Feed(_)) && idx == 1;
             card = card.child(
                 col()
                     .gap(px(7.))
                     .child(bold(name.to_string(), 13., SUB))
-                    .child(if secret { input.mask_toggle() } else { input }),
+                    .child(if reveal { input.mask_toggle() } else { input }),
             )
         }
         if let Form::Send(item) = form {
