@@ -205,6 +205,7 @@ impl Desk {
         } else {
             0x9daabc
         };
+        let running = self.tasks.iter().filter(|t| t.running()).count();
         let dl = self.tasks.iter().map(|t| t.dlspeed).sum();
         let ul = self.tasks.iter().map(|t| t.upspeed).sum();
         base.child(feeds).child(
@@ -281,7 +282,11 @@ impl Desk {
                                 .child(ic("icons/chevron-right.svg", 14., MUTED)),
                         )
                         .child(row().gap(px(7.)).child(dot(state)).child(label(
-                            qb_status,
+                            if connected {
+                                format!("已连接 · {running} 项运行中")
+                            } else {
+                                qb_status.to_owned()
+                            },
                             12.,
                             if connected { GREEN } else { SUB },
                         )))
@@ -293,7 +298,7 @@ impl Desk {
                                     .child(label(format!("↑  {}/s", bytes(ul)), 12., GREEN)),
                             )
                         })
-                        .on_click(cx.listener(|app, _, w, cx| app.open(Form::Qb, w, cx))),
+                        .on_click(cx.listener(|app, _, w, cx| app.show_running(w, cx))),
                 )
                 .child(
                     row()

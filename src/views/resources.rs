@@ -1,4 +1,5 @@
 use super::*;
+use crate::covers::Picture;
 use crate::schedule::{clock, interval};
 use std::sync::Arc;
 
@@ -152,6 +153,25 @@ fn info_link(id: &'static str, name: &'static str, url: String) -> Stateful<Div>
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
+fn zoomable(
+    id: impl Into<ElementId>,
+    item: &Item,
+    image: Arc<RenderImage>,
+    width: f32,
+    height: f32,
+    cx: &mut Context<Desk>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .child(cover(item, Some(image.clone()), width, height, true))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.enlarged = Some(image.clone());
+            cx.notify()
+        }))
+}
+
 impl Desk {
     fn resource_row(&mut self, index: usize, wide: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let i = self.visible[index].clone();
@@ -261,6 +281,7 @@ impl Desk {
     }
     fn choose(&mut self, item: &Item, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
         self.selected = item.id.clone();
+        self.covers.select_gallery(&item.id);
         self.fresh.remove(&item.id);
         self.focus.focus(w);
         cx.notify();
@@ -356,6 +377,66 @@ impl Desk {
         }
     }
 
+    fn gallery_panel(&mut self, item: &Item, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.art_enabled(item) {
+            return None;
+        }
+        let page = self.covers.gallery(self.archive.as_ref()?, item, cx)?;
+        let total = item.meta.gallery.len();
+        let mut heading = row()
+            .gap(px(6.))
+            .child(bold("附图", 14., TEXT))
+            .child(label(format!("{total} 张"), 12., MUTED))
+            .child(gap());
+        if page.pages > 1 {
+            let previous = (page.index + page.pages - 1) % page.pages;
+            let next = (page.index + 1) % page.pages;
+            let turn = |id, icon, index| {
+                small(id, icon, SUB).on_click(cx.listener(move |app, _, _, cx| {
+                    app.covers.show_gallery_page(index);
+                    cx.notify();
+                }))
+            };
+            heading = heading
+                .child(turn("gallery-prev", "icons/chevron-left.svg", previous))
+                .child(label(
+                    format!("{} / {}", page.index + 1, page.pages),
+                    12.,
+                    SUB,
+                ))
+                .child(turn("gallery-next", "icons/chevron-right.svg", next));
+        }
+        let (width, height) = match total {
+            1 => (272., 153.),
+            2 => (133., 80.),
+            _ => (86., 60.),
+        };
+        let mut thumbnails = row().w_full().flex_wrap().gap(px(6.));
+        for (index, picture) in page.pictures.into_iter().enumerate() {
+            let tile = row()
+                .w(px(width))
+                .h(px(height))
+                .flex_none()
+                .justify_center()
+                .bg(rgb(HOVER))
+                .rounded(px(6.));
+            thumbnails = thumbnails.child(match picture {
+                Picture::Ready(image) => {
+                    tile.child(zoomable(("gallery", index), item, image, width, height, cx))
+                }
+                Picture::Loading => tile.child(label("加载中…", 11., MUTED)),
+                Picture::Unavailable => tile.child(label("暂不可用", 11., MUTED)),
+            });
+        }
+        Some(
+            col()
+                .flex_none()
+                .gap(px(6.))
+                .child(heading)
+                .child(thumbnails),
+        )
+    }
+
     fn inspector(&mut self, i: &Item, cx: &mut Context<Self>) -> Div {
         let demo = i.id.starts_with("demo-");
         let starred = self.library.stars.contains_key(&i.id);
@@ -448,16 +529,7 @@ impl Desk {
                     .gap(px(12.))
                     .flex_none()
                     .child(if let Some(texture) = media {
-                        let full = texture.clone();
-                        div()
-                            .id("expand-cover")
-                            .cursor_pointer()
-                            .child(cover(i, Some(texture), 106., h, true))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.enlarged = Some(full.clone());
-                                cx.notify()
-                            }))
-                            .into_any_element()
+                        zoomable("expand-cover", i, texture, 106., h, cx).into_any_element()
                     } else {
                         cover(i, None, 106., h, true).into_any_element()
                     })
@@ -507,6 +579,9 @@ impl Desk {
                         ))
                     }),
             );
+        }
+        if let Some(gallery) = self.gallery_panel(i, cx) {
+            info = info.child(gallery);
         }
         info = info.child(line());
         let music = i.kind == "音乐";

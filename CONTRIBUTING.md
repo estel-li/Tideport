@@ -1,8 +1,8 @@
 # 参与开发
 
-欢迎提交问题和改进建议。汐港使用 Rust 2024、GPUI 和 GPUI Component，目前针对 macOS 开发。
+欢迎提交问题和改进建议。汐港使用 Rust 2024、GPUI 和 GPUI Component，支持 macOS 与 Windows x64。
 
-## 本地开发
+## macOS 本地开发
 
 安装 Rust stable、完整的 Xcode 和 Metal Toolchain。以下命令假定 Xcode 位于默认目录。
 
@@ -26,6 +26,24 @@ xcrun metal -v
 
 打包脚本默认输出 `dist/Tideport.app`。运行 `./scripts/package.sh debug` 会生成 `target/TideportDev.app`。
 
+## Windows x64
+
+[Windows 工作流](.github/workflows/windows.yml) 在推送至 `main`、推送 `v*` 标签或手动触发时使用 Windows runner 编译。工作流包含离线测试，成功后上传可解压运行的程序包。macOS 应用在本机编译。
+
+本地 Windows 构建需要 Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK 和 Rust MSVC 工具链。在仓库根目录使用 PowerShell 执行以下命令。
+
+```powershell
+$fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+  Sort-Object FullName -Descending | Select-Object -First 1
+if (!$fxc) { throw 'Windows SDK fxc.exe is missing' }
+$env:GPUI_FXC_PATH = $fxc.FullName
+$env:Path = "$($fxc.DirectoryName);$env:Path"
+cargo build --locked --release
+cargo test --locked --release
+```
+
+Windows 端可执行文件位于 `target\release\tideport.exe`。GPUI 在发布构建期间调用 Windows SDK 的 HLSL 编译器，应用图标通过 `build.rs` 嵌入程序。
+
 ## 提交前检查
 
 ```sh
@@ -46,7 +64,7 @@ cargo test --locked
 | `src/covers.rs` | 图片来源校验、后台补齐、解码和显示缓存 |
 | `src/archive.rs` | SQLite schema、条目加密、增量写入、历史恢复和海报存储 |
 | `src/qb.rs`、`src/torrent.rs` | [qBittorrent WebUI API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) 与种子标识 |
-| `src/store.rs` | macOS 钥匙串与本地配置 |
+| `src/store.rs` 和 `src/secrets.rs` | 分类路径、本地偏好、macOS 钥匙串和 Windows DPAPI |
 | `src/integration.rs` | 本机模拟服务与集成测试 |
 
 ## 反馈问题

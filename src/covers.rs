@@ -1,6 +1,6 @@
 //! Only fetch HTTPS artwork from known image hosts. No feed cookies, account
 //! headers, or signed URLs are shared. SQLite stores one scaled JPEG per image URL.
-use crate::{app::Desk, archive::Archive, metadata::Meta};
+use crate::{app::Desk, archive::Archive, feed::Item, metadata::Meta};
 use anyhow::{Context as _, Result};
 use directories::ProjectDirs;
 use gpui::{Context, RenderImage};
@@ -19,6 +19,7 @@ use url::Url;
 
 const MAX_BYTES: u64 = 6 * 1024 * 1024;
 const MAX_TEXTURES: usize = 72;
+const GALLERY_PAGE_SIZE: usize = 6;
 static HTTP: LazyLock<Option<Client>> = LazyLock::new(|| {
     Client::builder()
         .redirect(Policy::custom(|a| {
@@ -215,13 +216,33 @@ impl From<&Meta> for Job {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Poster,
+    Gallery,
+}
+
+pub enum Picture {
+    Ready(Arc<RenderImage>),
+    Loading,
+    Unavailable,
+}
+
+pub struct GalleryPage {
+    pub index: usize,
+    pub pages: usize,
+    pub pictures: Vec<Picture>,
+}
+
 #[derive(Default)]
 pub struct Covers {
     textures: HashMap<String, (Arc<RenderImage>, Instant)>,
     pending: VecDeque<Job>,
     backlog: VecDeque<Job>,
     loading: HashSet<String>,
-    wanted: HashSet<String>,
+    wanted: HashMap<String, Purpose>,
+    gallery_item: Option<String>,
+    gallery_page: usize,
     pub stored: HashSet<String>,
     targets: HashSet<String>,
     pub saved: usize,
@@ -252,6 +273,10 @@ impl Covers {
         sources: impl Iterator<Item = &'a Meta>,
         cx: &mut Context<Desk>,
     ) {
+        self.plan_backlog(sources);
+        self.pump(db, cx)
+    }
+    fn plan_backlog<'a>(&mut self, sources: impl Iterator<Item = &'a Meta>) {
         self.backlog.clear();
         self.targets.clear();
         self.saved = 0;
@@ -266,7 +291,6 @@ impl Covers {
                 self.backlog.push_back(Job::from(m));
             }
         }
-        self.pump(db, cx)
     }
 
     pub fn get(
@@ -275,31 +299,100 @@ impl Covers {
         m: &Meta,
         cx: &mut Context<Desk>,
     ) -> Option<Arc<RenderImage>> {
-        let key = &m.poster_key;
+        match self.request(&m.poster_key, &m.poster, m.station_image, Purpose::Poster) {
+            Picture::Ready(image) => Some(image),
+            Picture::Loading => {
+                self.pump(db, cx);
+                None
+            }
+            Picture::Unavailable => None,
+        }
+    }
+    fn request(&mut self, key: &str, url: &str, station_image: bool, purpose: Purpose) -> Picture {
         if key.is_empty() {
-            return None;
+            return Picture::Unavailable;
         }
         if let Some((texture, time)) = self.textures.get_mut(key) {
             *time = Instant::now();
-            return Some(texture.clone());
+            return Picture::Ready(texture.clone());
         }
         if self.cooling(key) {
-            return None;
+            return Picture::Unavailable;
         }
-        if self.wanted.insert(key.clone()) && !self.loading.contains(key) {
+        if let Some(existing) = self.wanted.get_mut(key) {
+            // A shared URL can be a still here and another item's list poster.
+            if purpose == Purpose::Poster {
+                *existing = Purpose::Poster;
+            }
+            return Picture::Loading;
+        }
+        self.wanted.insert(key.to_owned(), purpose);
+        if !self.loading.contains(key) {
             if self.pending.len() >= 64
                 && let Some(old) = self.pending.pop_front()
             {
                 self.wanted.remove(&old.key);
             }
-            self.pending.push_back(Job::from(m));
+            self.pending.push_back(Job {
+                key: key.to_owned(),
+                url: url.to_owned(),
+                station_image,
+            });
         }
+        Picture::Loading
+    }
+    // Only pointer and keyboard selection opt in. An automatically highlighted
+    // first row (including after searching or filtering) stays poster-only.
+    pub fn select_gallery(&mut self, id: &str) {
+        if self.gallery_item.as_deref() != Some(id) {
+            self.clear_gallery();
+            self.gallery_item = Some(id.to_owned());
+        }
+    }
+    pub fn clear_gallery(&mut self) {
+        self.gallery_item = None;
+        self.show_gallery_page(0);
+    }
+    pub fn show_gallery_page(&mut self, index: usize) {
+        self.gallery_page = index;
+        self.wanted.retain(|_, purpose| *purpose == Purpose::Poster);
+        self.pending
+            .retain(|job| self.wanted.contains_key(&job.key));
+    }
+    fn prepare_gallery(&mut self, item: &Item) -> Option<GalleryPage> {
+        let m = &item.meta;
+        if self.gallery_item.as_deref() != Some(&item.id) || m.gallery.is_empty() {
+            return None;
+        }
+        let pages = m.gallery.len().div_ceil(GALLERY_PAGE_SIZE);
+        let index = self.gallery_page.min(pages - 1);
+        let pictures = m
+            .gallery
+            .iter()
+            .skip(index * GALLERY_PAGE_SIZE)
+            .take(GALLERY_PAGE_SIZE)
+            .map(|url| self.request(&key(url), url, m.station_image, Purpose::Gallery))
+            .collect();
+        Some(GalleryPage {
+            index,
+            pages,
+            pictures,
+        })
+    }
+    pub fn gallery(
+        &mut self,
+        db: &Archive,
+        item: &Item,
+        cx: &mut Context<Desk>,
+    ) -> Option<GalleryPage> {
+        let page = self.prepare_gallery(item)?;
         self.pump(db, cx);
-        None
+        Some(page)
     }
     pub fn reset_queue(&mut self) {
         self.pending.clear();
         self.wanted.clear();
+        self.clear_gallery();
     }
     fn pump(&mut self, db: &Archive, cx: &mut Context<Desk>) {
         while self.loading.len() < 3 {
@@ -324,7 +417,7 @@ impl Covers {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |app, cx| {
-                    let visible = app.covers.wanted.remove(&key);
+                    let visible = app.covers.wanted.remove(&key).is_some();
                     app.covers.loading.remove(&key);
                     match result {
                         Ok(Some(texture)) => {
@@ -403,4 +496,81 @@ fn sends_bare_origin_only_to_first_party() {
     assert_eq!(headers(local, true)["referer"], "https://rss.m-team.cc/");
     assert!(!headers(local, false).contains_key("referer"));
     assert!(!headers("https://img3.pixhost.to/art.jpg", true).contains_key("referer"));
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::*;
+
+    fn item() -> Item {
+        let poster = "https://img.m-team.cc/front.jpg".to_string();
+        Item {
+            id: "landscapes".into(),
+            meta: Arc::new(Meta {
+                poster_key: key(&poster),
+                poster,
+                gallery: (0..=GALLERY_PAGE_SIZE)
+                    .map(|index| format!("https://img.m-team.cc/view-{index}.jpg"))
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn auto_selection_and_archive_only_need_the_poster() {
+        let item = item();
+        let mut cache = Covers::default();
+        cache.plan_backlog(std::iter::once(item.meta.as_ref()));
+        assert_eq!(cache.total(), 1);
+        assert_eq!(cache.backlog.len(), 1);
+        assert_eq!(cache.backlog[0].key, item.meta.poster_key);
+        assert!(cache.prepare_gallery(&item).is_none());
+        assert!(cache.pending.is_empty());
+
+        cache.select_gallery(&item.id);
+        let page = cache.prepare_gallery(&item).unwrap();
+        assert_eq!((page.index, page.pages), (0, 2));
+        assert_eq!(page.pictures.len(), GALLERY_PAGE_SIZE);
+        cache.prepare_gallery(&item).unwrap();
+        assert_eq!(cache.pending.len(), GALLERY_PAGE_SIZE);
+        assert_eq!(cache.total(), 1);
+        cache.show_gallery_page(1);
+        assert!(cache.pending.is_empty());
+        let page = cache.prepare_gallery(&item).unwrap();
+        assert_eq!(page.pictures.len(), 1);
+        assert_eq!(cache.pending[0].url, item.meta.gallery[GALLERY_PAGE_SIZE]);
+        cache.reset_queue();
+        assert!(cache.prepare_gallery(&item).is_none());
+        assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn changing_selection_drops_only_gallery_work_and_reuses_cached_images() {
+        let item = item();
+        let mut cache = Covers::default();
+        let urls = &item.meta.gallery;
+        let texture = Arc::new(RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(8, 8),
+        )]));
+        cache
+            .textures
+            .insert(key(&urls[0]), (texture, Instant::now()));
+        cache.errors.insert(key(&urls[1]), Instant::now());
+        cache.loading.insert(key(&urls[2]));
+        cache.select_gallery(&item.id);
+        let page = cache.prepare_gallery(&item).unwrap();
+        assert!(matches!(page.pictures[0], Picture::Ready(_)));
+        assert!(matches!(page.pictures[1], Picture::Unavailable));
+        assert!(matches!(page.pictures[2], Picture::Loading));
+        assert_eq!(cache.pending.len(), GALLERY_PAGE_SIZE - 3);
+        // Another list row uses one of these pictures as its poster.
+        cache.request(&key(&urls[3]), &urls[3], false, Purpose::Poster);
+        cache.select_gallery("other");
+        assert!(cache.prepare_gallery(&item).is_none());
+        assert_eq!(cache.wanted.len(), 1);
+        assert_eq!(cache.pending.len(), 1);
+        assert_eq!(cache.pending[0].url, urls[3]);
+    }
 }

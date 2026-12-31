@@ -1,7 +1,7 @@
 use crate::{
     archive::{Archive, Delta, Snapshot},
     feed::{self, Item, KINDS},
-    qb::{Qb, Task as Download},
+    qb::{Qb, Task as Download, TaskFilter},
     store::{Endpoint, Feed, Library, Settings},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -48,6 +48,8 @@ pub struct Desk {
     pub scroll: UniformListScrollHandle,
     pub modal: Option<Form>,
     pub fields: Vec<Entity<InputState>>,
+    suggested_path: String,
+    category_listener: Option<Subscription>,
     pub busy: bool,
     pub restore_focus: bool,
     pub notice: Option<(String, bool)>,
@@ -61,7 +63,7 @@ pub struct Desk {
     pub grid_cols: usize,
     pub fresh: HashSet<String>,
     pub only_4k: bool,
-    pub task_filter: usize,
+    pub task_filter: TaskFilter,
     pub active_task: String,
     pub status: Option<String>,
     locked: bool,
@@ -125,6 +127,8 @@ impl Desk {
             scroll: UniformListScrollHandle::new(),
             modal: None,
             fields: vec![],
+            suggested_path: String::new(),
+            category_listener: None,
             busy: false,
             restore_focus: false,
             locked: error.is_some(),
@@ -139,7 +143,7 @@ impl Desk {
             grid_cols: 1,
             fresh: HashSet::new(),
             only_4k: false,
-            task_filter: 0,
+            task_filter: TaskFilter::All,
             active_task: String::new(),
             status: None,
             sent_notice: Instant::now(),
@@ -308,6 +312,7 @@ impl Desk {
             ))
         });
         if !self.visible.iter().any(|i| i.id == self.selected) {
+            self.covers.clear_gallery();
             self.selected = self
                 .visible
                 .first()
@@ -326,7 +331,7 @@ impl Desk {
         self.page = page;
         self.filter = 0;
         self.only_4k = false;
-        self.task_filter = 0;
+        self.task_filter = TaskFilter::All;
         let hint = if self.page == Page::Tasks {
             "搜索任务、分类或目录"
         } else {
@@ -339,6 +344,12 @@ impl Desk {
         self.focus.focus(w);
         self.reset_view(cx);
         cx.notify();
+    }
+    pub fn show_running(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Page::Tasks, w, cx);
+        self.task_filter = TaskFilter::Running;
+        self.poll(true, cx);
+        cx.notify()
     }
     pub fn toggle(&mut self, item: Item, cx: &mut Context<Self>) {
         if self.locked {
@@ -494,17 +505,19 @@ impl Desk {
             Err(e) => self.flash(format!("{source} · {e}，已保留本地记录"), true),
         }
     }
+    pub fn art_enabled(&self, i: &Item) -> bool {
+        !self
+            .settings
+            .feeds
+            .iter()
+            .any(|f| f.label == i.source && f.no_art)
+    }
     pub fn artwork(
         &mut self,
         i: &Item,
         cx: &mut Context<Self>,
     ) -> Option<std::sync::Arc<RenderImage>> {
-        if self
-            .settings
-            .feeds
-            .iter()
-            .any(|f| f.label == i.source && f.no_art)
-        {
+        if !self.art_enabled(i) {
             return None;
         }
         self.covers.get(self.archive.as_ref()?, &i.meta, cx)
@@ -611,6 +624,16 @@ impl Desk {
         })
         .detach();
     }
+    fn path_for(&self, kind: &str, category: &str) -> String {
+        self.settings
+            .qb
+            .as_ref()
+            .and_then(|e| self.library.paths.lookup(e, kind, category))
+            .or_else(|| self.qb.as_ref().map(|q| q.path.as_str()))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     pub fn open(&mut self, form: Form, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.enlarged.is_some() {
             return;
@@ -633,6 +656,11 @@ impl Desk {
             return;
         }
         self.error = None;
+        self.category_listener = None;
+        let kind = match &form {
+            Form::Send(i) => i.kind.clone(),
+            _ => String::new(),
+        };
         let mut inputs = vec![];
         let mut field = |placeholder: &'static str, initial: &str, mask: bool| {
             inputs.push(cx.new(|cx| {
@@ -669,15 +697,33 @@ impl Desk {
                 field("WebUI 密码", "", true);
             }
             Form::Send(_) | Form::Local(_) => {
-                field(
-                    "留空使用默认目录",
-                    self.qb.as_ref().map(|q| q.path.as_str()).unwrap_or(""),
-                    false,
-                );
+                self.suggested_path = self.path_for(&kind, "");
+                field("留空使用默认目录", &self.suggested_path, false);
                 field("可选，例如 Movies", "", false);
                 field("多个标签用英文逗号分隔", "", false);
             }
             Form::Forget(_) => {}
+        }
+        if matches!(&form, Form::Send(_) | Form::Local(_)) {
+            let path = inputs[0].clone();
+            self.category_listener = Some(cx.subscribe_in(
+                &inputs[1],
+                w,
+                move |app, category, ev: &InputEvent, w, cx| {
+                    if !matches!(ev, InputEvent::Change) || app.busy {
+                        return;
+                    }
+                    // Changing the category should not overwrite an edit to the path.
+                    if path.read(cx).value().as_ref() != app.suggested_path {
+                        return;
+                    }
+                    let next = app.path_for(&kind, category.read(cx).value().as_ref());
+                    if next != app.suggested_path {
+                        app.suggested_path.clone_from(&next);
+                        path.update(cx, |input, cx| input.set_value(next, w, cx));
+                    }
+                },
+            ));
         }
         if !inputs.is_empty() {
             let index = if matches!(form, Form::Feed(_)) && !inputs[0].read(cx).value().is_empty() {
@@ -711,6 +757,8 @@ impl Desk {
         cx.notify()
     }
     pub fn hide(&mut self) {
+        self.category_listener = None;
+        self.suggested_path.clear();
         self.fields.clear();
         self.modal = None;
         self.error = None;
@@ -935,8 +983,15 @@ impl Desk {
                     return;
                 };
                 let (path, category, tags) = (val(0), val(1), val(2));
-                let id = if let Form::Send(i) = &send {
-                    Some(i.id.clone())
+                let (id, kind) = match &send {
+                    Form::Send(i) => (Some(i.id.clone()), i.kind.clone()),
+                    _ => (None, String::new()),
+                };
+                let preference = if path != self.suggested_path.trim() {
+                    self.settings
+                        .qb
+                        .clone()
+                        .map(|endpoint| (endpoint, path.clone(), category.clone()))
                 } else {
                     None
                 };
@@ -973,11 +1028,19 @@ impl Desk {
                                     },
                                     false,
                                 );
+                                let mut changed = false;
+                                if added && let Some((endpoint, path, category)) = preference {
+                                    app.library
+                                        .paths
+                                        .remember(&endpoint, &kind, &category, &path);
+                                    changed = true;
+                                }
                                 if let Some(key) = id {
                                     app.library.sent.insert(key, hash);
-                                    if app.library.save().is_err() {
-                                        app.flash("任务已确认，但本地记录写入失败", true)
-                                    }
+                                    changed = true;
+                                }
+                                if changed && app.library.save().is_err() {
+                                    app.flash("任务已确认，但本地记录写入失败", true)
                                 }
                             }
                             Err(e) => app.error = Some(e.to_string()),

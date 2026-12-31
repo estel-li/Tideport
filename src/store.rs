@@ -130,6 +130,7 @@ pub struct Library {
     pub grid: bool,
     pub stars: BTreeMap<String, Item>,
     pub sent: BTreeMap<String, String>,
+    pub paths: DownloadPaths,
 }
 
 impl Library {
@@ -145,5 +146,83 @@ impl Library {
     }
     pub fn save(&self) -> Result<()> {
         write_private(&Self::path()?, &serde_json::to_vec(self)?)
+    }
+}
+
+// Path defaults are local UI preferences. An endpoint or account change must
+// never send a job to a directory learned from a different downloader.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct DownloadPaths(BTreeMap<String, String>);
+
+impl DownloadPaths {
+    fn key(qb: &Endpoint, group: &str, name: &str) -> String {
+        let base = qb.base.trim().trim_end_matches('/');
+        format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{base}\0{}\0{group}\0{}",
+                qb.user.trim(),
+                name.trim()
+            ))
+        )
+    }
+
+    pub fn lookup(&self, qb: &Endpoint, kind: &str, category: &str) -> Option<&str> {
+        self.0
+            .get(&Self::key(qb, "category", category))
+            .or_else(|| self.0.get(&Self::key(qb, "kind", kind)))
+            .map(String::as_str)
+    }
+
+    // Only call after qB confirms creation. Clearing the path opts back into
+    // the server default. A manually overridden path applies to both scopes.
+    pub fn remember(&mut self, qb: &Endpoint, kind: &str, category: &str, path: &str) {
+        for (scope, name) in [("kind", kind), ("category", category)] {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let key = Self::key(qb, scope, name);
+            if path.trim().is_empty() {
+                self.0.remove(&key);
+            } else {
+                self.0.insert(key, path.trim().into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn download_paths_follow_resource_kind_and_explicit_category() {
+        let qb = Endpoint {
+            base: "http://nas.example:8080/".into(),
+            user: "sample".into(),
+            ..Default::default()
+        };
+        let mut lib: Library =
+            serde_json::from_str(r#"{"grid":true,"stars":{},"sent":{}}"#).unwrap();
+        lib.paths.remember(&qb, "电影", "", " /电影 ");
+        lib.paths.remember(&qb, "剧集", "", "/shows");
+        lib.paths.remember(&qb, "", "UHD", "/media/uhd");
+        let bytes = serde_json::to_vec(&lib).unwrap();
+        let mut paths = serde_json::from_slice::<Library>(&bytes).unwrap().paths;
+        assert_eq!(paths.lookup(&qb, "电影", ""), Some("/电影"));
+        assert_eq!(paths.lookup(&qb, "剧集", ""), Some("/shows"));
+        assert_eq!(paths.lookup(&qb, "电影", " UHD "), Some("/media/uhd"));
+        assert_eq!(paths.lookup(&qb, "", "UHD"), Some("/media/uhd"));
+        assert_eq!(paths.lookup(&qb, "动漫", ""), None);
+        let mut other = qb.clone();
+        other.user = "another".into();
+        assert_eq!(paths.lookup(&other, "电影", ""), None);
+        other.base = "http://other.example".into();
+        other.user = qb.user.clone();
+        assert_eq!(paths.lookup(&other, "电影", ""), None);
+        paths.remember(&qb, "电影", "", "/films");
+        assert_eq!(paths.lookup(&qb, "电影", ""), Some("/films"));
+        paths.remember(&qb, "电影", "", "");
+        assert_eq!(paths.lookup(&qb, "电影", ""), None);
+        assert_eq!(paths.lookup(&qb, "剧集", ""), Some("/shows"));
     }
 }

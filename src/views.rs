@@ -7,7 +7,7 @@ use crate::{
     app::*,
     display::{age, bytes},
     feed::{Item, KINDS},
-    qb::Task as Download,
+    qb::{Task as Download, TaskFilter},
 };
 use chrono::Utc;
 use gpui::{prelude::*, *};
@@ -148,17 +148,18 @@ fn key_value(name: &'static str, value: impl Into<SharedString>) -> Div {
 impl Desk {
     fn filters(&self, cx: &mut Context<Self>) -> Div {
         let tasks = self.page == Page::Tasks;
-        let kinds: &[&str] = if tasks {
-            &["全部", "下载中", "做种中", "已暂停", "异常"]
-        } else {
-            &KINDS
-        };
-        let selected = if tasks { self.task_filter } else { self.filter };
+        let task_labels = TaskFilter::TABS.map(|(_, label)| label);
+        let kinds: &[&str] = if tasks { &task_labels } else { &KINDS };
         let mut bar = row().flex_wrap().gap(px(3.)).flex_1().min_w_0();
         for (idx, title) in kinds.iter().enumerate() {
+            let active = if tasks {
+                TaskFilter::TABS[idx].0 == self.task_filter
+            } else {
+                idx == self.filter
+            };
             if !tasks
                 && idx > 0
-                && idx != selected
+                && !active
                 && !self.items.iter().any(|i| {
                     i.kind == *title && !matches!(&self.page,Page::Site(site) if *site!=i.source)
                 })
@@ -167,7 +168,6 @@ impl Desk {
             {
                 continue;
             }
-            let active = idx == selected;
             bar = bar.child(
                 row()
                     .id(("kind", idx))
@@ -189,7 +189,7 @@ impl Desk {
                     )
                     .on_click(cx.listener(move |app, _, w, cx| {
                         if tasks {
-                            app.task_filter = idx
+                            app.task_filter = TaskFilter::TABS[idx].0
                         } else {
                             app.filter = idx
                         }
@@ -296,6 +296,7 @@ impl Desk {
         *selected = keys[idx].to_string();
         if self.page != Page::Tasks {
             self.fresh.remove(selected);
+            self.covers.select_gallery(selected);
         }
         let row = if self.library.grid && self.page != Page::Tasks {
             idx / self.grid_cols.max(1)

@@ -3,7 +3,7 @@ use html5ever::{parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 use url::Url;
 
 macro_rules! re {
@@ -36,6 +36,9 @@ pub struct Meta {
     pub poster_key: String,
     #[serde(skip)]
     pub poster: String,
+    // Extra URLs belong only in the encrypted archive, like the primary URL.
+    #[serde(skip)]
+    pub gallery: Vec<String>,
     #[serde(skip)]
     pub station_image: bool,
     #[serde(skip)]
@@ -95,7 +98,7 @@ fn clean(text: &str, max: usize) -> String {
 #[derive(Default)]
 struct Description {
     text: String,
-    picture: String,
+    pictures: Vec<String>,
     refs: String,
 }
 
@@ -121,21 +124,27 @@ fn description(html: &str) -> Description {
                 ) {
                     out.text.push('\n')
                 }
-                for a in attrs.borrow().iter() {
-                    match (tag, a.name.local.as_ref()) {
-                        ("img", "src" | "data-src")
-                            if out.picture.is_empty() && out.text.len() < 1000 =>
-                        {
-                            if let Some(link) = crate::covers::approved(&a.value) {
-                                out.picture = link
-                            }
-                        }
-                        ("a", "href") => {
-                            out.refs.push('\n');
-                            out.refs.push_str(&a.value);
-                        }
-                        _ => {}
+                let attrs = attrs.borrow();
+                let attr = |key: &str| {
+                    attrs
+                        .iter()
+                        .find(|a| a.name.local.as_ref() == key)
+                        .map(|a| a.value.as_ref())
+                };
+                if tag == "img" {
+                    // Lazy images can carry a placeholder in src. Pick one source per tag.
+                    if let Some(link) = ["data-src", "data-original", "src"]
+                        .into_iter()
+                        .filter_map(attr)
+                        .find_map(crate::covers::approved)
+                    {
+                        out.pictures.push(link)
                     }
+                } else if tag == "a"
+                    && let Some(link) = attr("href")
+                {
+                    out.refs.push('\n');
+                    out.refs.push_str(link);
                 }
             }
             _ => {}
@@ -276,11 +285,11 @@ fn technical_tags(release: &str) -> Vec<String> {
     tags
 }
 
-pub fn extract(
+pub fn extract<'a>(
     title: &str,
     category: &str,
     html: &str,
-    picture: &str,
+    pictures: impl IntoIterator<Item = &'a str>,
     detail: &str,
     kind: &str,
 ) -> (String, Meta) {
@@ -302,9 +311,22 @@ pub fn extract(
         m.detail = format!("https://{}{}", link.host_str().unwrap(), link.path());
     }
     let desc = description(html);
-    m.poster = crate::covers::approved(picture).unwrap_or(desc.picture);
-    if !m.poster.is_empty() {
-        m.poster_key = crate::covers::key(&m.poster)
+    // Keep publisher-provided thumbnails ahead of pictures from the description.
+    let mut seen = HashSet::new();
+    for url in pictures
+        .into_iter()
+        .filter_map(crate::covers::approved)
+        .chain(desc.pictures)
+    {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        if m.poster.is_empty() {
+            m.poster_key = crate::covers::key(&url);
+            m.poster = url;
+        } else {
+            m.gallery.push(url);
+        }
     }
     let refs = format!("{}\n{}", desc.refs, desc.text);
     if let Some(cap) = re!(r"(?i)https?://movie\.douban\.com/subject/(\d{3,12})\b").captures(&refs)
@@ -485,7 +507,7 @@ mod tests {
             "[TV Series/HD]North 2026 S02 2160p WEB-DL H.265[向北 / 北方 | 全10集 [国语/简中]][7.44 GB][N/A]",
             "TV Series/HD",
             r#"<p><img src="https://img.m-team.cc/p.jpg"><br>◎导　　演　测试导演<br/>◎豆瓣评分　8.7/10 from 32 votes<br>◎IMDb评分　0.0 / 10<br/>◎片　　名　North<br/>◎语　　言　国语<br/>◎简　　介　<br>一段<b>剧情</b>。<script>alert()</script><br><br>截图</p>"#,
-            "",
+            [],
             "https://kp.m-team.cc/detail/123?token=private",
             "剧集",
         );
@@ -510,7 +532,7 @@ mod tests {
             "[Movie/HD]A Film 2024 1080p WEB-DL[null][43 GB][N/A]",
             "Movie/HD",
             "◎片　　名　电影名<br>◎IMDb链接　https://www.imdb.com/title/tt123456/<br>◎豆瓣链接　https://movie.douban.com/subject/12345/",
-            "",
+            [],
             "",
             "电影",
         );

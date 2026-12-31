@@ -6168,11 +6168,12 @@ dependencies = [
 
 [[package]]
 name = "tideport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
  "directories",
+ "embed-resource",
  "gpui",
  "gpui-component",
  "gpui-component-assets",

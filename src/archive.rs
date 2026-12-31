@@ -67,6 +67,8 @@ struct Record {
     // These are deliberately skipped in the existing JSON favorites format.
     download: Option<String>,
     poster: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gallery: Vec<String>,
     detail: String,
     station_image: bool,
 }
@@ -77,6 +79,7 @@ impl Record {
             item: item.clone(),
             download: item.url.clone(),
             poster: item.meta.poster.clone(),
+            gallery: item.meta.gallery.clone(),
             detail: item.meta.detail.clone(),
             station_image: item.meta.station_image,
         };
@@ -90,6 +93,7 @@ impl Record {
         row.item.url = row.download;
         let meta = Arc::make_mut(&mut row.item.meta);
         meta.poster = row.poster;
+        meta.gallery = row.gallery;
         meta.detail = row.detail;
         meta.station_image = row.station_image;
         Ok(row.item)
@@ -262,19 +266,24 @@ impl Archive {
                 if old.as_deref() == Some(&digest[..]) {
                     continue;
                 }
-                // A shortened description in a later window must not orphan
-                // an already archived poster.
-                if old.is_some() && item.meta.poster_key.is_empty() {
+                // Some feeds truncate the description on later refreshes.
+                // Do not attach the old gallery to an entirely new cover.
+                if old.is_some() && item.meta.gallery.is_empty() {
                     let data = tx.query_row(
                         "SELECT payload FROM entries WHERE source=? AND id=?",
                         params![source, item.id],
                         |row| row.get(0),
                     )?;
                     let prev = self.decode_entry(&tx, &source, &item.id, &f.label, data)?;
-                    if !prev.meta.poster_key.is_empty() {
+                    if !prev.meta.poster_key.is_empty()
+                        && (item.meta.poster_key.is_empty()
+                            || (prev.meta.poster_key == item.meta.poster_key
+                                && !prev.meta.gallery.is_empty()))
+                    {
                         let m = Arc::make_mut(&mut item.meta);
                         m.poster.clone_from(&prev.meta.poster);
                         m.poster_key.clone_from(&prev.meta.poster_key);
+                        m.gallery.clone_from(&prev.meta.gallery);
                         m.station_image = prev.meta.station_image;
                         bytes = Record::encode(&item)?;
                         digest = Sha256::digest(&bytes);
@@ -462,6 +471,41 @@ mod tests {
         f.url = f.url.replace("uid=1", "uid=2");
         assert!(db.restore(&f).unwrap().items.is_empty());
     }
+    #[test]
+    fn gallery_is_private_and_survives_partial_refreshes() {
+        let dir = tempdir().unwrap();
+        let db = test_db(&dir.path().join("gallery.sqlite3"));
+        let f = source();
+        let bare = item(&f, "test", "Sample");
+        let old = Record::encode(&bare).unwrap();
+        assert!(!String::from_utf8_lossy(&old).contains("gallery"));
+        assert!(
+            Record::decode(&old, &f.label)
+                .unwrap()
+                .meta
+                .gallery
+                .is_empty()
+        );
+        let mut full = bare.clone();
+        let url = "https://img.m-team.cc/forest.jpg";
+        Arc::make_mut(&mut full.meta).gallery.push(url.into());
+        assert!(!serde_json::to_string(&full).unwrap().contains(url));
+        db.merge(&f, vec![full], 10).unwrap();
+        assert!(
+            db.merge(&f, vec![bare.clone()], 20)
+                .unwrap()
+                .changed
+                .is_empty()
+        );
+        assert_eq!(db.restore(&f).unwrap().items[0].meta.gallery, [url]);
+        let mut changed = bare;
+        let meta = Arc::make_mut(&mut changed.meta);
+        meta.poster = "https://img.m-team.cc/sea.jpg".into();
+        meta.poster_key = covers::key(&meta.poster);
+        db.merge(&f, vec![changed], 30).unwrap();
+        assert!(db.restore(&f).unwrap().items[0].meta.gallery.is_empty());
+    }
+
     #[test]
     fn failed_batch_rolls_back_rows_and_timestamp() {
         let dir = tempdir().unwrap();

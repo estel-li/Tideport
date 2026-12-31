@@ -7,14 +7,7 @@ impl Desk {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                let active = match self.task_filter {
-                    1 => !t.stopped() && t.progress < 1. && t.status() != "异常",
-                    2 => t.status() == "做种中",
-                    3 => t.stopped(),
-                    4 => t.status() == "异常",
-                    _ => true,
-                };
-                active
+                self.task_filter.includes(t)
                     && (q.is_empty()
                         || format!("{} {} {}", t.name, t.category, t.save_path)
                             .to_lowercase()
@@ -133,8 +126,18 @@ impl Desk {
         if tasks.is_empty() {
             ui = ui.child(empty(
                 "download",
-                "没有符合条件的任务",
-                "可以从资源详情发送下载，或从本机添加 .torrent 种子文件。",
+                if self.task_filter == TaskFilter::Running
+                    && self.search.read(cx).value().is_empty()
+                {
+                    "当前没有运行中的任务"
+                } else {
+                    "没有符合条件的任务"
+                },
+                if self.task_filter == TaskFilter::Running {
+                    "切换到「全部」可查看排队、暂停和等待传输的任务。"
+                } else {
+                    "可以从资源详情发送下载，或从本机添加 .torrent 种子文件。"
+                },
             ));
         } else {
             ui = ui.child(

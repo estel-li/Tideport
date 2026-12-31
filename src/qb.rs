@@ -25,7 +25,48 @@ pub struct Task {
     pub added_on: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Downloading,
+    Seeding,
+    Paused,
+    Error,
+}
+
+impl TaskFilter {
+    pub const TABS: [(Self, &'static str); 6] = [
+        (Self::All, "全部"),
+        (Self::Running, "运行中"),
+        (Self::Downloading, "下载中"),
+        (Self::Seeding, "做种中"),
+        (Self::Paused, "已暂停"),
+        (Self::Error, "异常"),
+    ];
+    pub fn includes(self, t: &Task) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => t.running(),
+            Self::Downloading => !t.stopped() && t.progress < 1. && t.status() != "异常",
+            Self::Seeding => t.status() == "做种中",
+            Self::Paused => t.stopped(),
+            Self::Error => t.status() == "异常",
+        }
+    }
+}
 impl Task {
+    pub fn running(&self) -> bool {
+        match self.state.as_str() {
+            "error" | "missingFiles" | "queuedDL" | "queuedUP" | "unknown" => false,
+            _ if self.stopped() => false,
+            "downloading" | "uploading" | "metaDL" | "forcedMetaDL" | "checkingDL"
+            | "checkingUP" | "checkingResumeData" | "moving" | "allocating" => true,
+            // Forced or stalled torrents can remain idle for days.
+            _ => self.dlspeed > 0 || self.upspeed > 0,
+        }
+    }
     pub fn stopped(&self) -> bool {
         self.state.starts_with("paused") || self.state.starts_with("stopped")
     }
@@ -38,6 +79,7 @@ impl Task {
                 "queuedDL" | "queuedUP" => "排队中",
                 "checkingDL" | "checkingUP" | "checkingResumeData" => "校验中",
                 "moving" => "移动中",
+                "allocating" => "分配空间",
                 "stalledDL" => "等待下载",
                 "metaDL" | "forcedMetaDL" => "获取元数据",
                 _ if self.progress >= 1.0 => "做种中",
@@ -199,5 +241,34 @@ impl Qb {
             }
         }
         bail!("已提交但未在 qB 列表中确认，请先检查 NAS 任务")
+    }
+}
+
+#[test]
+fn running_filter_distinguishes_active_work_from_idle_torrents() {
+    for (state, speed, running) in [
+        ("downloading", 1, true),
+        ("uploading", 5, true),
+        ("checkingUP", 0, true),
+        ("moving", 0, true),
+        ("metaDL", 0, true),
+        ("forcedUP", 0, false),
+        ("forcedDL", 25, true),
+        ("stalledDL", 0, false),
+        ("stalledUP", 0, false),
+        ("queuedDL", 5, false),
+        ("queuedUP", 0, false),
+        ("stoppedDL", 1, false),
+        ("pausedUP", 0, false),
+        ("missingFiles", 0, false),
+        ("error", 0, false),
+    ] {
+        let task = Task {
+            state: state.into(),
+            upspeed: speed,
+            ..Default::default()
+        };
+        assert_eq!(TaskFilter::Running.includes(&task), running, "{state}");
+        assert!(TaskFilter::All.includes(&task));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tideport"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Native desktop RSS browser and qBittorrent remote built with Rust and GPUI"
 license = "MIT"
@@ -34,6 +34,9 @@ security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 tempfile = "3"

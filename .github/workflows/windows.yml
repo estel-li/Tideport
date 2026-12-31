@@ -45,6 +45,8 @@ jobs:
             ~/.cargo/registry/index
             target/release
           key: windows-x64-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-x64-${{ env.RUST_VERSION }}-
 
       - name: Build native executable
         run: cargo build --locked --release
@@ -57,8 +59,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/windows | Out-Null
           Copy-Item target/release/tideport.exe dist/windows/Tideport.exe
-          Copy-Item LICENSE, README.md dist/windows/
-          Copy-Item -Recurse docs, assets dist/windows/
+          Copy-Item LICENSE, README.md, CONTRIBUTING.md dist/windows/
+          Copy-Item -Recurse docs dist/windows/
+          New-Item -ItemType Directory -Force dist/windows/assets | Out-Null
+          Copy-Item assets/mark.svg dist/windows/assets/
           Get-FileHash dist/windows/Tideport.exe -Algorithm SHA256
           cargo clean -p tideport --release
 

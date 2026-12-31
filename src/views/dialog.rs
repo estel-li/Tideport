@@ -30,7 +30,7 @@ impl Desk {
             Form::Send(item) => (
                 "发送到 NAS",
                 item.title.clone(),
-                &["保存路径 · 使用 qB 可见的目录", "分类", "标签"],
+                &["保存路径 · 使用 qB 可见的目录", "qB 分类（可选）", "标签"],
                 "确认发送",
             ),
             Form::Local(path) => (
@@ -39,7 +39,7 @@ impl Desk {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                &["保存路径 · 使用 qB 可见的目录", "分类", "标签"],
+                &["保存路径 · 使用 qB 可见的目录", "qB 分类（可选）", "标签"],
                 "确认发送",
             ),
             Form::Forget(Some(i)) => (
@@ -84,6 +84,28 @@ impl Desk {
                     .child(bold(name.to_string(), 13., SUB))
                     .child(if secret { input.mask_toggle() } else { input }),
             )
+        }
+        if let Form::Send(item) = form {
+            card = card.child(
+                label(
+                    format!(
+                        "成功新增任务后，记住「{}」的保存路径。清空路径可恢复 qB 默认目录。",
+                        item.kind
+                    ),
+                    12.,
+                    SUB,
+                )
+                .line_height(px(18.)),
+            );
+        } else if matches!(form, Form::Local(_)) {
+            card = card.child(
+                label(
+                    "填写 qB 分类后可按分类记住路径，清空路径可恢复默认目录。",
+                    12.,
+                    SUB,
+                )
+                .line_height(px(18.)),
+            );
         }
         if let Form::Feed(idx) = form {
             let mut intervals = row().gap(px(5.));

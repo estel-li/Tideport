@@ -2,7 +2,7 @@ use crate::store::Feed;
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use reqwest::{blocking::Client, redirect::Policy};
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Read, time::Duration};
@@ -294,6 +294,26 @@ pub fn load(feed: &Feed) -> Result<Vec<Item>> {
     parse(text, feed)
 }
 
+fn image_type(node: Node<'_, '_>) -> bool {
+    node.attribute("medium") == Some("image")
+        || node
+            .attribute("type")
+            .is_some_and(|s| s.starts_with("image/"))
+}
+
+fn image_url<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    match node.tag_name().name() {
+        "thumbnail" | "image" => {}
+        "content" | "enclosure" if image_type(node) => {}
+        "link" if node.attribute("rel") == Some("enclosure") && image_type(node) => {}
+        _ => return None,
+    }
+    node.attribute("url")
+        .or_else(|| node.attribute("href"))
+        .or_else(|| node.children().find(|n| n.has_tag_name("url"))?.text())
+        .or_else(|| node.text())
+}
+
 pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
     let doc = Document::parse(text.trim_start_matches('\u{feff}').trim())
         .map_err(|_| anyhow!("无法解析订阅，请确认使用 RSS 地址而非网页地址"))?;
@@ -334,7 +354,7 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
             .filter(|n| {
                 n.tag_name().name() == "enclosure" || n.attribute("rel") == Some("enclosure")
             })
-            .filter(|n| !n.attribute("type").is_some_and(|s| s.starts_with("image/")))
+            .filter(|n| !image_type(*n))
             .max_by_key(|n| n.attribute("type") == Some("application/x-bittorrent"));
         let enc_url = enc
             .and_then(|n| n.attribute("url").or_else(|| n.attribute("href")))
@@ -436,20 +456,19 @@ pub(crate) fn parse(text: &str, feed: &Feed) -> Result<Vec<Item>> {
             .map(field)
             .max_by_key(|v| v.len())
             .unwrap_or("");
-        let image = node
-            .children()
-            .find(|n| {
-                n.tag_name().name() == "thumbnail"
-                    || (matches!(n.tag_name().name(), "content" | "enclosure" | "image")
-                        && (n.attribute("medium") == Some("image")
-                            || n.attribute("type").is_some_and(|t| t.starts_with("image/"))))
-            })
-            .and_then(|n| n.attribute("url").or_else(|| n.attribute("href")))
-            .unwrap_or_default();
-        let (display, mut meta) =
-            crate::metadata::extract(title, raw_kind, description, image, field("link"), KINDS[k]);
+        let pictures = node.descendants().filter_map(image_url);
+        let (display, mut meta) = crate::metadata::extract(
+            title,
+            raw_kind,
+            description,
+            pictures,
+            field("link"),
+            KINDS[k],
+        );
         meta.station_image = base.origin().ascii_serialization() == "https://rss.m-team.cc"
-            && meta.poster.starts_with("https://img.m-team.cc/");
+            && std::iter::once(&meta.poster)
+                .chain(&meta.gallery)
+                .any(|url| url.starts_with("https://img.m-team.cc/"));
         items.push(Item {
             id,
             source: feed.label.clone(),
@@ -526,6 +545,75 @@ mod tests {
         assert_eq!(items[0].url.as_deref(), Some("https://example.org/dl?a=1"));
         assert!(items[1].url.is_none());
     }
+
+    #[test]
+    fn collects_approved_images_in_order_and_keeps_them_out_of_favorites() {
+        let xml = format!(
+            r#"<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item>
+                <title>Coastal views</title>
+                <media:thumbnail url="https://example.org/untrusted.jpg"/>
+                <media:group>
+                    <media:thumbnail url="https://img3.pixhost.to/front.jpg"/>
+                    <media:content medium="image" url="https://img.m-team.cc/coast.png"/>
+                </media:group>
+                <link rel="enclosure" type="image/webp" href="https://img.m-team.cc/cliffs.webp"/>
+                <enclosure type="image/png" url="https://img.m-team.cc/coast.png#again"/>
+                <description><![CDATA[
+                    <img src="https://img3.pixhost.to/front.jpg">
+                    <img src="https://img.m-team.cc/private.jpg?passkey=SECRET">
+                    <img src="http://img.m-team.cc/insecure.jpg">
+                    <script><img src="https://img.m-team.cc/script.jpg"></script>
+                    {}
+                    <img src="https://img.m-team.cc/placeholder.jpg" data-src="https://img.m-team.cc/view.jpg">
+                    <img data-original="https://img.m-team.cc/island.jpg">
+                ]]></description>
+            </item></channel></rss>"#,
+            "A long description. ".repeat(70)
+        );
+        let feed = Feed {
+            url: "https://rss.m-team.cc/fixture".into(),
+            ..source()
+        };
+        let item = parse(&xml, &feed).unwrap().remove(0);
+        assert!(item.url.is_none());
+        assert_eq!(item.meta.poster, "https://img3.pixhost.to/front.jpg");
+        assert_eq!(item.meta.poster_key, crate::covers::key(&item.meta.poster));
+        assert_eq!(
+            item.meta.gallery,
+            [
+                "https://img.m-team.cc/coast.png",
+                "https://img.m-team.cc/cliffs.webp",
+                "https://img.m-team.cc/view.jpg",
+                "https://img.m-team.cc/island.jpg",
+            ]
+        );
+        assert!(item.meta.station_image);
+        assert!(!parse(&xml, &source()).unwrap()[0].meta.station_image);
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains("https://"));
+        assert!(!json.contains("SECRET"));
+        assert!(
+            serde_json::from_str::<Item>(&json)
+                .unwrap()
+                .meta
+                .gallery
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn first_approved_description_image_stays_the_poster() {
+        let xml = r#"<rss><channel><item><title>Forest</title><description><![CDATA[
+            <img src="data:image/png;base64,abc">
+            <img src="https://img.m-team.cc/front.jpg">
+            <img src="https://img.m-team.cc/front.jpg#duplicate">
+            <img data-src="https://img.m-team.cc/trees.jpg">
+        ]]></description></item></channel></rss>"#;
+        let item = parse(xml, &source()).unwrap().remove(0);
+        assert_eq!(item.meta.poster, "https://img.m-team.cc/front.jpg");
+        assert_eq!(item.meta.gallery, ["https://img.m-team.cc/trees.jpg"]);
+    }
+
     #[test]
     fn fallback_and_duplication() {
         let item = "<item><title>ABC.S02 [2.5 GiB]</title><link>https://example.org/download.php?id=2</link></item>";

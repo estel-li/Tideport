@@ -1,6 +1,7 @@
 # 应用资源
 
 - [mark.svg](mark.svg) 是汐港的矢量图标，打包脚本会据此生成 macOS 应用图标。
+- [tideport.ico](tideport.ico) 由同一矢量图标导出，在 Windows 编译时嵌入 EXE。
 - [Info.plist](Info.plist) 是应用包的元数据模板。
 - [atlas.png](atlas.png) 是为离线示例生成的九宫格图集。应用将它裁成九张封面，示例标题和资源信息均为虚构。真实订阅使用站点提供的图片，不使用示例封面替代缺失的海报。
 
