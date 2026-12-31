@@ -2,7 +2,7 @@
 name = "tideport"
 version = "0.3.0"
 edition = "2024"
-description = "Native macOS RSS browser and qBittorrent remote built with Rust and GPUI"
+description = "Native desktop RSS browser and qBittorrent remote built with Rust and GPUI"
 license = "MIT"
 repository = "https://github.com/estel-li/Tideport"
 readme = "README.md"
@@ -22,13 +22,18 @@ roxmltree = "0.21"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 url = "2"
-security-framework = "3"
 sha1 = "0.10"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 regex = "1"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 tempfile = "3"

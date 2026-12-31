@@ -1,27 +1,23 @@
 //! The feed window is a delta, not a list of deletions. SQLite owns the
-//! history. Connection settings and the archive key live in macOS Keychain.
+//! history. Connection settings and the archive key live in OS-protected storage.
+use crate::secrets::Secret;
 use crate::{feed::Item, store::Feed};
 use anyhow::{Context, Result, anyhow, ensure};
-use directories::ProjectDirs;
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use security_framework::passwords::{get_generic_password, set_generic_password};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
-const SERVICE: &str = "app.tideport.desktop.archive";
-const ACCOUNT: &str = "archive-v1";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS feeds(
     source TEXT PRIMARY KEY,
@@ -129,23 +125,16 @@ fn unseal<'a>(key: &LessSafeKey, aad: &str, data: &'a mut [u8]) -> Result<&'a [u
     let nonce = Nonce::try_assume_unique_for_key(n).map_err(|_| anyhow!("归档内容不完整"))?;
     key.open_in_place(nonce, Aad::from(aad.as_bytes()), body)
         .map(|p| &*p)
-        .map_err(|_| anyhow!("归档无法解密，请检查钥匙串和本机数据库"))
+        .map_err(|_| anyhow!("归档无法解密，请检查系统凭据和本机数据库"))
 }
 
 impl Archive {
     pub fn open() -> Result<Self> {
-        let dirs =
-            ProjectDirs::from("app", "Tideport", "Tideport").context("找不到应用数据目录")?;
-        Self::at(&dirs.data_local_dir().join("archive.sqlite3"))
+        Self::at(&crate::store::data_dir()?.join("archive.sqlite3"))
     }
     pub(crate) fn at(path: &Path) -> Result<Self> {
         fs::create_dir_all(path.parent().context("归档路径无效")?)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
+        crate::store::private_file(path, false)?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(4))?;
         conn.execute_batch(
@@ -174,18 +163,16 @@ impl Archive {
         if let Some(key) = self.0.key.get() {
             return Ok(key);
         }
-        let bytes = match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(bytes) => bytes,
-            Err(e) if e.code() == -25300 => {
+        let bytes = match Secret::Archive.read()? {
+            Some(bytes) => bytes,
+            None => {
                 let exists: bool =
                     db.query_row("SELECT EXISTS(SELECT 1 FROM entries)", [], |r| r.get(0))?;
-                ensure!(!exists, "钥匙串中缺少订阅归档密钥");
+                ensure!(!exists, "系统凭据中缺少订阅归档密钥");
                 let bytes = random::<32>()?;
-                set_generic_password(SERVICE, ACCOUNT, &bytes)
-                    .context("无法将归档密钥保存到钥匙串")?;
+                Secret::Archive.write(&bytes)?;
                 bytes.to_vec()
             }
-            Err(_) => anyhow::bail!("无法读取订阅归档密钥，请允许访问钥匙串"),
         };
         let _ = self.0.key.set(cipher(&bytes)?);
         self.0.key.get().context("归档密钥初始化失败")

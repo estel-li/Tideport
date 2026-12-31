@@ -1,0 +1,71 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Rust MSVC and the Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version --verbose
+          "RUST_VERSION=$(rustc --version)" >> $env:GITHUB_ENV
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe is missing' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          $fxc.DirectoryName >> $env:GITHUB_PATH
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target/release
+          key: windows-x64-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build native executable
+        run: cargo build --locked --release
+
+      - name: Run offline tests
+        run: cargo test --locked --release
+
+      - name: Stage portable build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/windows | Out-Null
+          Copy-Item target/release/tideport.exe dist/windows/Tideport.exe
+          Copy-Item LICENSE, README.md dist/windows/
+          Copy-Item -Recurse docs, assets dist/windows/
+          Get-FileHash dist/windows/Tideport.exe -Algorithm SHA256
+          cargo clean -p tideport --release
+
+      - name: Upload portable Windows build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Tideport-windows-x64
+          path: dist/windows/
+          if-no-files-found: error
+          retention-days: 30

@@ -53,7 +53,7 @@ impl Desk {
             ),
             Form::Forget(None) => (
                 "断开下载器",
-                "将从本机钥匙串移除 qB 登录信息。NAS 上的下载和做种将继续运行。".into(),
+                "将从本机移除 qB 登录信息。NAS 上的下载和做种将继续运行。".into(),
                 &[],
                 "确认断开",
             ),
@@ -153,7 +153,11 @@ impl Desk {
         }
         if matches!(form, Form::Qb | Form::Feed(_)) {
             card = card.child(row().gap(px(6.)).child(ic("lock", 14., MUTED)).child(label(
-                "连接信息保存在本机 macOS 钥匙串",
+                if cfg!(windows) {
+                    "连接信息由 Windows 当前用户加密保护"
+                } else {
+                    "连接信息保存在本机 macOS 钥匙串"
+                },
                 12.,
                 MUTED,
             )))

@@ -30,3 +30,4 @@ library.tmp
 *.sqlite3-*
 *.db
 *.db-*
+*.dpapi

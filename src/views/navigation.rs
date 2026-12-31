@@ -49,7 +49,7 @@ impl Desk {
             .border_color(rgb(LINE))
             .child(
                 div()
-                    .h(px(50.))
+                    .h(px(if cfg!(windows) { 18. } else { 50. }))
                     .flex_none()
                     .window_control_area(WindowControlArea::Drag),
             )
@@ -307,7 +307,11 @@ impl Desk {
                         .child(ic("icons/settings.svg", 17., SUB))
                         .child(label("下载器设置", 13., SUB))
                         .child(gap())
-                        .child(label("⌘ ,", 12., MUTED))
+                        .child(label(
+                            if cfg!(windows) { "Ctrl ," } else { "⌘ ," },
+                            12.,
+                            MUTED,
+                        ))
                         .on_click(cx.listener(|app, _, w, cx| app.open(Form::Qb, w, cx))),
                 ),
         )
@@ -364,7 +368,10 @@ impl Desk {
                         ),
                     )
                     .when(self.search.read(cx).value().is_empty(), |s| {
-                        s.child(label("⌘ K", 11., MUTED).flex_none())
+                        s.child(
+                            label(if cfg!(windows) { "Ctrl K" } else { "⌘ K" }, 11., MUTED)
+                                .flex_none(),
+                        )
                     }),
             )
             .child(

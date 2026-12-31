@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod archive;
 mod covers;
@@ -9,6 +11,7 @@ mod integration;
 mod metadata;
 mod qb;
 mod schedule;
+mod secrets;
 mod store;
 mod torrent;
 mod views;
@@ -29,13 +32,13 @@ fn main() {
         Theme::change(ThemeMode::Light, None, cx);
         gpui_component::set_locale("zh-CN");
         cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", Close, None),
-            KeyBinding::new("cmd-k", Find, None),
-            KeyBinding::new("cmd-f", Find, None),
-            KeyBinding::new("cmd-r", Refresh, None),
-            KeyBinding::new("cmd-n", Subscribe, None),
-            KeyBinding::new("cmd-,", Settings, None),
+            KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("secondary-w", Close, None),
+            KeyBinding::new("secondary-k", Find, None),
+            KeyBinding::new("secondary-f", Find, None),
+            KeyBinding::new("secondary-r", Refresh, None),
+            KeyBinding::new("secondary-n", Subscribe, None),
+            KeyBinding::new("secondary-,", Settings, None),
             KeyBinding::new("escape", Cancel, None),
             KeyBinding::new("down", Next, Some("Workspace")),
             KeyBinding::new("up", Previous, Some("Workspace")),
@@ -47,6 +50,7 @@ fn main() {
             }
         })
         .detach();
+        #[cfg(target_os = "macos")]
         cx.set_menus(vec![
             Menu {
                 name: "汐港".into(),

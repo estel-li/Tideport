@@ -1,15 +1,42 @@
-use crate::feed::Item;
+use crate::{feed::Item, secrets::Secret};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
-use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-const SERVICE: &str = "app.tideport.desktop";
-const ACCOUNT: &str = "connections";
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(ProjectDirs::from("app", "Tideport", "Tideport")
+        .context("找不到应用数据目录")?
+        .data_local_dir()
+        .to_owned())
+}
+
+pub fn private_file(path: &Path, truncate: bool) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(truncate);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(path.parent().context("应用数据路径无效")?)?;
+    let tmp = path.with_extension("tmp");
+    let mut out = private_file(&tmp, true)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(tmp, path)?;
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Feed {
@@ -84,21 +111,16 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(s) => Ok(serde_json::from_slice(&s).context("钥匙串中的设置无法解析")?),
-            Err(e) if e.code() == -25300 => Ok(Self::default()),
-            Err(_) => anyhow::bail!("无法读取 macOS 钥匙串，请允许访问后重新打开应用"),
+        match Secret::Connections.read()? {
+            Some(s) => Ok(serde_json::from_slice(&s).context("本机连接设置无法解析")?),
+            None => Ok(Self::default()),
         }
     }
     pub fn save(&self) -> Result<()> {
         if self.feeds.is_empty() && self.qb.is_none() {
-            match delete_generic_password(SERVICE, ACCOUNT) {
-                Err(e) if e.code() != -25300 => anyhow::bail!("无法移除钥匙串记录"),
-                _ => return Ok(()),
-            }
+            return Secret::Connections.remove();
         }
-        set_generic_password(SERVICE, ACCOUNT, &serde_json::to_vec(self)?)
-            .context("无法写入 macOS 钥匙串")
+        Secret::Connections.write(&serde_json::to_vec(self)?)
     }
 }
 
@@ -112,8 +134,7 @@ pub struct Library {
 
 impl Library {
     fn path() -> Result<PathBuf> {
-        let dir = ProjectDirs::from("app", "Tideport", "Tideport").context("找不到配置目录")?;
-        Ok(dir.data_local_dir().join("library.json"))
+        Ok(data_dir()?.join("library.json"))
     }
     pub fn load() -> Result<Self> {
         let path = Self::path()?;
@@ -123,18 +144,6 @@ impl Library {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
     pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("tmp");
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        out.write_all(&serde_json::to_vec(self)?)?;
-        out.sync_all()?;
-        fs::rename(tmp, path)?;
-        Ok(())
+        write_private(&Self::path()?, &serde_json::to_vec(self)?)
     }
 }

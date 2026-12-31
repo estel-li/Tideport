@@ -361,7 +361,7 @@ impl Render for Desk {
         } else {
             self.resources(f32::from(w.viewport_size().width), cx)
         });
-        row()
+        let content = row()
             .relative()
             .size_full()
             .overflow_hidden()
@@ -421,6 +421,12 @@ impl Render for Desk {
                             cx.notify()
                         })),
                 )
-            })
+            });
+        #[cfg(windows)]
+        let content = col()
+            .size_full()
+            .child(gpui_component::TitleBar::new().child("汐港 Tideport"))
+            .child(div().flex_1().min_h_0().child(content));
+        content
     }
 }
