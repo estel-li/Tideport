@@ -13,7 +13,7 @@ macro_rules! re {
     }};
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
     pub original: String,

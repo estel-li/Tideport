@@ -1,7 +1,15 @@
 use super::*;
 use crate::covers::Picture;
 use crate::schedule::{clock, interval};
+use gpui_component::tooltip::Tooltip;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bookmark {
+    Row,
+    Poster,
+    Detail,
+}
 
 fn cover(i: &Item, image: Option<Arc<RenderImage>>, width: f32, height: f32, full: bool) -> Div {
     if i.id.starts_with("demo-") {
@@ -173,10 +181,77 @@ fn zoomable(
 }
 
 impl Desk {
+    fn bookmark(&self, item: &Item, style: Bookmark, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = item.id.clone();
+        let saved = self.library.stars.contains_key(&id);
+        let color = if saved { BLUE } else { SUB };
+        let icon = if saved { "marked" } else { "bookmark" };
+        let button = row()
+            .id((ElementId::from("favorite"), id.clone()))
+            .flex_none()
+            .justify_center()
+            .cursor_pointer()
+            .rounded(px(8.));
+        let button = match style {
+            Bookmark::Row => button
+                .size(px(32.))
+                .hover(|s| s.bg(rgb(0xdfeeff)))
+                .child(ic(icon, 17., if saved { BLUE } else { MUTED })),
+            Bookmark::Poster => button
+                .absolute()
+                .top(px(7.))
+                .left(px(7.))
+                .size(px(28.))
+                .bg(if saved {
+                    rgba(0x1967e9ff)
+                } else {
+                    rgba(0x101c31bd)
+                })
+                .hover(|s| s.bg(rgb(0x115bcf)))
+                .child(ic(icon, 16., WHITE)),
+            Bookmark::Detail => button
+                .h(px(30.))
+                .min_w(px(81.))
+                .px(px(10.))
+                .ml(px(6.))
+                .gap(px(5.))
+                .bg(rgb(if saved { SEL } else { SIDE }))
+                .hover(|s| s.bg(rgb(0xdfeeff)))
+                .child(ic(icon, 15., color))
+                .child(bold(if saved { "已收藏" } else { "收藏" }, 13., color)),
+        };
+        button
+            .tooltip(move |w, cx| {
+                let hint = Tooltip::new(if saved {
+                    "取消收藏"
+                } else {
+                    "加入收藏"
+                });
+                if style == Bookmark::Detail {
+                    hint.action(&crate::ToggleFavorite, Some("Workspace"))
+                        .build(w, cx)
+                } else {
+                    hint.build(w, cx)
+                }
+            })
+            .on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count() == 1 {
+                    app.toggle_favorite(&id, cx);
+                }
+            }))
+    }
+
     fn resource_row(&mut self, index: usize, wide: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let i = self.visible[index].clone();
         let selected = i.id == self.selected;
-        let marked = self.library.stars.contains_key(&i.id);
+        let time = if self.resource_order() == ResourceOrder::Saved {
+            self.library
+                .saved_at(&i.id)
+                .map_or_else(|| "—".into(), |ms| time_text(ms / 1000))
+        } else {
+            time_text(i.time)
+        };
         let quality = i.quality();
         let demo = i.id.starts_with("demo-");
         let art = self.artwork(&i, cx);
@@ -237,8 +312,7 @@ impl Desk {
                                     if quality == "4K" { BLUE } else { SUB },
                                 ))
                             })
-                            .when_some(found, |v, t| v.child(pill(t.status(), 0xe0f5ed, GREEN)))
-                            .when(marked, |v| v.child(ic("marked", 13., BLUE))),
+                            .when_some(found, |v, t| v.child(pill(t.status(), 0xe0f5ed, GREEN))),
                     )
                     .child(label(info, 12., MUTED).truncate()),
             )
@@ -271,12 +345,8 @@ impl Desk {
                     .text_right()
                     .flex_none(),
             )
-            .child(
-                label(time_text(i.time), 12., MUTED)
-                    .w(px(75.))
-                    .text_right()
-                    .flex_none(),
-            )
+            .child(label(time, 12., MUTED).w(px(75.)).text_right().flex_none())
+            .child(self.bookmark(&i, Bookmark::Row, cx))
             .on_click(cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&i, e, w, cx)))
     }
     fn choose(&mut self, item: &Item, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -306,6 +376,7 @@ impl Desk {
                 } else {
                     cover(&item, image, width, height, false)
                 })
+                .child(self.bookmark(&item, Bookmark::Poster, cx))
                 .when_some(item.meta.score(), |s, (_, score)| {
                     s.child(
                         bold(format!("★ {score}"), 11., WHITE)
@@ -323,13 +394,6 @@ impl Desk {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("  ·  ");
-            let label_line = row()
-                .gap(px(4.))
-                .w_full()
-                .child(bold(item.title.clone(), 13., TEXT).truncate())
-                .when(self.library.stars.contains_key(&item.id), |v| {
-                    v.child(ic("marked", 13., BLUE))
-                });
             cells = cells.child(
                 col()
                     .id(("tile", idx))
@@ -344,7 +408,7 @@ impl Desk {
                     .cursor_pointer()
                     .hover(|v| v.border_color(rgb(0xafceff)))
                     .child(layout)
-                    .child(label_line)
+                    .child(bold(item.title.clone(), 13., TEXT).truncate())
                     .child(label(sub, 12., SUB).truncate())
                     .on_click(
                         cx.listener(move |app, e: &ClickEvent, w, cx| app.choose(&item, e, w, cx)),
@@ -357,6 +421,13 @@ impl Desk {
         let h = self.library.sent.get(&item.id).or(item.hash.as_ref())?;
         self.tasks.iter().find(|t| t.matches(h))
     }
+    fn detached_favorite(&self, item: &Item) -> bool {
+        self.page == Page::Stars
+            && self.archive.is_some()
+            && item.url.is_none()
+            && !item.id.starts_with("demo-")
+            && !self.items.iter().any(|live| live.id == item.id)
+    }
     fn download(&mut self, i: Item, w: &mut Window, cx: &mut Context<Self>) {
         if i.id.starts_with("demo-") {
             self.open(Form::Feed(None), w, cx)
@@ -367,6 +438,8 @@ impl Desk {
             if let Some(ix) = self.tasks.iter().position(|t| t.hash == self.active_task) {
                 self.scroll.scroll_to_item(ix, ScrollStrategy::Center)
             }
+        } else if self.detached_favorite(&i) {
+            self.open(Form::Feed(None), w, cx)
         } else if i.url.is_none() {
             self.flash("此条目没有可用的种子链接，请刷新或更换订阅源", true);
             cx.notify()
@@ -439,8 +512,6 @@ impl Desk {
 
     fn inspector(&mut self, i: &Item, cx: &mut Context<Self>) -> Div {
         let demo = i.id.starts_with("demo-");
-        let starred = self.library.stars.contains_key(&i.id);
-        let item = i.clone();
         let text = if i.meta.original.is_empty() {
             i.title.clone()
         } else {
@@ -466,14 +537,7 @@ impl Desk {
                             cx.notify()
                         },
                     )))
-                    .child(
-                        small(
-                            "star",
-                            if starred { "marked" } else { "bookmark" },
-                            if starred { BLUE } else { SUB },
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| app.toggle(item.clone(), cx))),
-                    ),
+                    .child(self.bookmark(i, Bookmark::Detail, cx)),
             );
         let mut info = col()
             .id(SharedString::from(format!("inspect-{}", i.id)))
@@ -638,6 +702,9 @@ impl Desk {
                 s.child(key_value("做种人数", n.to_string()).flex_none())
             })
             .child(key_value("发布时间", time_text(i.time)).flex_none())
+            .when_some(self.library.saved_at(&i.id), |s, ms| {
+                s.child(key_value("收藏时间", time_text(ms / 1000)).flex_none())
+            })
             .when_some(self.linked(i), |s, t| {
                 s.child(key_value("下载状态", t.status()).flex_none())
             });
@@ -649,6 +716,12 @@ impl Desk {
             )
         } else if self.linked(i).is_some() {
             ("download", "查看下载任务", "已在 NAS 找到对应任务。")
+        } else if self.detached_favorite(i) {
+            (
+                "rss",
+                "添加原订阅",
+                "已保留本机收藏。重新添加原订阅后可获取下载链接。",
+            )
         } else if i.url.is_none() {
             ("refresh", "刷新订阅", "当前条目没有可用的种子链接。")
         } else if self.qb.is_none() {
@@ -692,7 +765,7 @@ impl Desk {
     }
     pub(super) fn has_kind(&self, kind: &str) -> bool {
         match &self.page {
-            Page::Stars => self.library.stars.values().any(|i| i.kind == kind),
+            Page::Stars => self.library.favorites(self.demo()).any(|i| i.kind == kind),
             Page::Site(site) => self
                 .items
                 .iter()
@@ -709,7 +782,9 @@ impl Desk {
                 .filter(|i| self.fresh.contains(&i.id))
                 .count()
         };
-        let count = if self.demo() {
+        let count = if self.page == Page::Stars {
+            format!("{} 条收藏", self.visible.len())
+        } else if self.demo() {
             format!("{} 条资源", self.visible.len())
         } else {
             format!("本地 {} 条", self.visible.len())
@@ -726,8 +801,28 @@ impl Desk {
                 s.child(label(format!("新增 {fresh}"), 12., BLUE).flex_none())
             })
             .child(gap());
+        if self.removed_favorite.is_some() {
+            return footer.child(label("已取消收藏", 13., SUB)).child(
+                bold("撤销", 13., BLUE)
+                    .id("undo-favorite")
+                    .cursor_pointer()
+                    .py(px(5.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(rgb(SEL)))
+                    .on_click(cx.listener(|app, _, _, cx| app.undo_favorite(cx))),
+            );
+        }
         if self.demo() {
-            return footer.child(label("离线预览", 12., MUTED));
+            return footer.child(label(
+                if self.page == Page::Stars {
+                    "本机收藏"
+                } else {
+                    "离线预览"
+                },
+                12.,
+                MUTED,
+            ));
         }
         let chosen = self
             .settings
@@ -800,7 +895,7 @@ impl Desk {
             } else if self.page == Page::Stars {
                 (
                     "还没有收藏",
-                    "点击资源详情右上角的书签，稍后可以回到这里查看。",
+                    "点击列表或海报上的书签，把想看的资源保存在这里。",
                 )
             } else if self.restoring {
                 ("正在读取本地归档…", "请稍候。")
@@ -809,7 +904,17 @@ impl Desk {
             } else {
                 ("暂无资源", "请检查订阅源或重新刷新。")
             };
-            return content.child(empty("collection", a, b)).child(footer);
+            return content
+                .child(empty(
+                    if self.page == Page::Stars {
+                        "bookmark"
+                    } else {
+                        "collection"
+                    },
+                    a,
+                    b,
+                ))
+                .child(footer);
         }
         let area = width - 204. - 314.;
         let count = self.visible.len();
@@ -857,7 +962,20 @@ impl Desk {
                     )
                 })
                 .child(label("大小", 12., MUTED).text_right().w(px(73.)))
-                .child(label("发布", 12., MUTED).text_right().w(px(75.)));
+                .child(
+                    label(
+                        if self.resource_order() == ResourceOrder::Saved {
+                            "收藏于"
+                        } else {
+                            "发布"
+                        },
+                        12.,
+                        MUTED,
+                    )
+                    .text_right()
+                    .w(px(75.)),
+                )
+                .child(label("收藏", 12., MUTED).text_center().w(px(32.)));
             let list = uniform_list(
                 "resources",
                 count,

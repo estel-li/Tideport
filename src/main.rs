@@ -25,7 +25,16 @@ use gpui_component::{Root, Theme, ThemeMode};
 actions!(
     tideport,
     [
-        Quit, Find, Refresh, Subscribe, Settings, Close, Cancel, Next, Previous
+        Quit,
+        Find,
+        Refresh,
+        Subscribe,
+        Settings,
+        ToggleFavorite,
+        Close,
+        Cancel,
+        Next,
+        Previous
     ]
 );
 
@@ -40,6 +49,7 @@ fn main() {
             KeyBinding::new("secondary-k", Find, None),
             KeyBinding::new("secondary-f", Find, None),
             KeyBinding::new("secondary-r", Refresh, None),
+            KeyBinding::new("secondary-d", ToggleFavorite, Some("Workspace")),
             KeyBinding::new("secondary-n", Subscribe, None),
             KeyBinding::new("secondary-,", Settings, None),
             KeyBinding::new("escape", Cancel, None),
@@ -68,6 +78,7 @@ fn main() {
                 items: vec![
                     MenuItem::action("添加订阅…", Subscribe),
                     MenuItem::action("搜索", Find),
+                    MenuItem::action("收藏或取消收藏", ToggleFavorite),
                     MenuItem::action("刷新", Refresh),
                     MenuItem::separator(),
                     MenuItem::action("关闭窗口", Close),

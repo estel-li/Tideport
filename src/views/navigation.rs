@@ -81,9 +81,8 @@ impl Desk {
                 "我的收藏",
                 "bookmark",
                 self.library
-                    .stars
-                    .values()
-                    .filter(|i| i.kind != ADULT && (self.demo() || !i.id.starts_with("demo-")))
+                    .favorites(self.demo())
+                    .filter(|i| i.kind != ADULT)
                     .count(),
                 Page::Stars,
             ),
@@ -349,7 +348,7 @@ impl Desk {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(bold(title.to_owned(), 21., TEXT).truncate().max_w(px(200.)))
-            .when(self.demo() && !tasks, |s| {
+            .when(self.demo() && !tasks && self.page != Page::Stars, |s| {
                 s.child(pill("示例数据", 0xfff3d9, 0x9e6713))
             })
             .child(

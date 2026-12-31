@@ -25,7 +25,7 @@ pub const KINDS: [&str; 13] = [
     "其他",
     ADULT,
 ];
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub source: String,

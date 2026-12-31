@@ -229,21 +229,8 @@ impl Desk {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(HOVER)))
                         .child(ic("sort", 15., SUB))
-                        .child(label(
-                            ["最新发布", "体积最大", "评分优先", "做种最多"][self.order],
-                            12.,
-                            SUB,
-                        ))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.order = (app.order + 1)
-                                % if app.items.iter().any(|i| i.seeds.is_some()) {
-                                    4
-                                } else {
-                                    3
-                                };
-                            app.reset_view(cx);
-                            cx.notify()
-                        })),
+                        .child(label(self.resource_order().label(), 12., SUB))
+                        .on_click(cx.listener(|app, _, _, cx| app.cycle_order(cx))),
                 )
                 .child(
                     small(
@@ -372,6 +359,11 @@ impl Render for Desk {
                 }
             }))
             .on_action(cx.listener(|app, _: &crate::Refresh, _, cx| app.refresh(cx)))
+            .on_action(cx.listener(|app, _: &crate::ToggleFavorite, w, cx| {
+                if !app.search.read(cx).focus_handle(cx).is_focused(w) {
+                    app.toggle_favorite(&app.selected.clone(), cx);
+                }
+            }))
             .on_action(cx.listener(|app, _: &crate::Subscribe, w, cx| {
                 if app.modal.is_none() && app.enlarged.is_none() {
                     app.open(Form::Feed(None), w, cx)

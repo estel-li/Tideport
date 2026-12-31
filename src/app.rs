@@ -2,7 +2,7 @@ use crate::{
     archive::{Archive, Delta, Snapshot},
     feed::{self, ADULT, Item},
     qb::{Qb, Task as Download, TaskFilter},
-    store::{Endpoint, Feed, Library, Settings},
+    store::{Endpoint, Favorite, Feed, Library, Settings},
 };
 use anyhow::{Result, anyhow, ensure};
 use gpui::*;
@@ -25,9 +25,47 @@ impl Page {
     pub fn search_hint(&self) -> &'static str {
         if *self == Self::Tasks {
             "搜索任务、分类或目录"
+        } else if *self == Self::Stars {
+            "搜索收藏、站点或格式"
         } else {
             "搜索资源、站点或格式"
         }
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum ResourceOrder {
+    Saved,
+    Published,
+    Size,
+    Rating,
+    Seeds,
+}
+
+impl ResourceOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Saved => "最近收藏",
+            Self::Published => "最新发布",
+            Self::Size => "体积最大",
+            Self::Rating => "评分优先",
+            Self::Seeds => "做种最多",
+        }
+    }
+
+    fn key(self, item: &Item, library: &Library) -> (u64, i64) {
+        let primary = match self {
+            Self::Saved => library.saved_at(&item.id).unwrap_or_default().max(0) as u64,
+            Self::Published => item.time.max(0) as u64,
+            Self::Size => item.size,
+            Self::Rating => item
+                .meta
+                .score()
+                .and_then(|(_, v)| v.parse::<f64>().ok())
+                .map(|n| (n * 100.) as u64)
+                .unwrap_or(0),
+            Self::Seeds => item.seeds.unwrap_or_default(),
+        };
+        (primary, item.time)
     }
 }
 #[derive(Clone)]
@@ -72,7 +110,9 @@ pub struct Desk {
     pub selected: String,
     pub filter: Option<&'static str>,
     pub adult: AdultAccess,
-    pub order: usize,
+    order: ResourceOrder,
+    favorites_order: ResourceOrder,
+    pub removed_favorite: Option<(Favorite, Task<()>)>,
     pub scroll: UniformListScrollHandle,
     pub modal: Option<Form>,
     pub fields: Vec<Entity<InputState>>,
@@ -152,7 +192,9 @@ impl Desk {
             selected: String::new(),
             filter: None,
             adult: AdultAccess::Locked,
-            order: 0,
+            order: ResourceOrder::Published,
+            favorites_order: ResourceOrder::Saved,
+            removed_favorite: None,
             scroll: UniformListScrollHandle::new(),
             modal: None,
             fields: vec![],
@@ -256,7 +298,19 @@ impl Desk {
         if let Some(last) = snapshot.last {
             self.schedule.restore(source, last);
         }
-        self.items.extend(snapshot.items.into_iter().map(Arc::new));
+        self.append_items(snapshot.items);
+    }
+    fn append_items(&mut self, items: Vec<Item>) {
+        let mut changed = false;
+        for mut item in items {
+            if let Some(favorite) = self.library.stars.get_mut(&item.id) {
+                changed |= favorite.refresh(&mut item);
+            }
+            self.items.push(Arc::new(item));
+        }
+        if changed && !self.locked && self.library.save().is_err() {
+            self.flash("资源已存入本机，更新收藏快照失败", true);
+        }
     }
     fn queue_posters(&mut self, cx: &mut Context<Self>) {
         let Some(db) = &self.archive else { return };
@@ -281,6 +335,33 @@ impl Desk {
     pub fn flash(&mut self, msg: impl Into<String>, bad: bool) {
         self.sent_notice = Instant::now();
         self.notice = Some((msg.into(), bad))
+    }
+    pub fn resource_order(&self) -> ResourceOrder {
+        if self.page == Page::Stars {
+            self.favorites_order
+        } else {
+            self.order
+        }
+    }
+    pub fn cycle_order(&mut self, cx: &mut Context<Self>) {
+        let favorites = self.page == Page::Stars;
+        let order = if favorites {
+            &mut self.favorites_order
+        } else {
+            &mut self.order
+        };
+        *order = match *order {
+            ResourceOrder::Saved => ResourceOrder::Published,
+            ResourceOrder::Published => ResourceOrder::Size,
+            ResourceOrder::Size => ResourceOrder::Rating,
+            ResourceOrder::Rating if self.visible.iter().any(|i| i.seeds.is_some()) => {
+                ResourceOrder::Seeds
+            }
+            _ if favorites => ResourceOrder::Saved,
+            _ => ResourceOrder::Published,
+        };
+        self.reset_view(cx);
+        cx.notify()
     }
     pub fn rebuild(&mut self, cx: &App) {
         let query = self.search.read(cx).value().to_lowercase();
@@ -319,30 +400,15 @@ impl Desk {
             let live: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
             self.visible.extend(
                 self.library
-                    .stars
-                    .values()
-                    .filter(|i| !i.id.starts_with("demo-") && !live.contains(i.id.as_str()))
+                    .favorites(self.demo())
+                    .filter(|i| !live.contains(i.id.as_str()))
                     .filter(|i| matches(i))
-                    .cloned()
-                    .map(Arc::new),
+                    .cloned(),
             );
         }
-        self.visible.sort_by_key(|i| {
-            std::cmp::Reverse((
-                match self.order {
-                    1 => i.size,
-                    2 => i
-                        .meta
-                        .score()
-                        .and_then(|(_, v)| v.parse::<f64>().ok())
-                        .map(|n| (n * 100.) as u64)
-                        .unwrap_or(0),
-                    3 => i.seeds.unwrap_or_default(),
-                    _ => i.time.max(0) as u64,
-                },
-                i.time,
-            ))
-        });
+        let order = self.resource_order();
+        self.visible
+            .sort_by_key(|i| std::cmp::Reverse(order.key(i, &self.library)));
         if !self.visible.iter().any(|i| i.id == self.selected) {
             self.covers.clear_gallery();
             self.selected = self
@@ -394,21 +460,69 @@ impl Desk {
         self.poll(true, cx);
         cx.notify()
     }
-    pub fn toggle(&mut self, item: Item, cx: &mut Context<Self>) {
+    pub fn toggle_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.page == Page::Tasks || self.modal.is_some() || self.enlarged.is_some() {
+            return;
+        }
+        let Some(index) = self.visible.iter().position(|item| item.id == id) else {
+            return;
+        };
         if self.locked {
             self.flash("无法写入，请先恢复配置读取权限", true);
             cx.notify();
             return;
         }
         let mut lib = self.library.clone();
-        if lib.stars.remove(&item.id).is_none() {
-            lib.stars.insert(item.id.clone(), item);
+        let removed = lib.stars.remove(id);
+        if removed.is_none() {
+            let favorite =
+                Favorite::new(&self.visible[index], chrono::Utc::now().timestamp_millis());
+            lib.stars.insert(id.into(), favorite);
         }
+        if lib.save().is_err() {
+            self.flash("无法保存收藏", true);
+            cx.notify();
+            return;
+        }
+        self.library = lib;
+        // Dropping the previous timer cancels it, so it cannot dismiss a later undo.
+        self.removed_favorite = removed.map(|favorite| {
+            let timer = cx.spawn(async move |this, cx| {
+                Timer::after(Duration::from_secs(6)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.removed_favorite = None;
+                    cx.notify();
+                });
+            });
+            (favorite, timer)
+        });
+        if self.page == Page::Stars {
+            let removed_selection = self.selected == id;
+            self.rebuild(cx);
+            if removed_selection && !self.visible.is_empty() {
+                self.selected
+                    .clone_from(&self.visible[index.min(self.visible.len() - 1)].id);
+            }
+        }
+        cx.notify();
+    }
+    pub fn undo_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some((removed, _)) = &self.removed_favorite else {
+            return;
+        };
+        let mut favorite = removed.clone();
+        let id = favorite.item.id.clone();
+        if let Some(live) = self.items.iter_mut().find(|item| item.id == id) {
+            favorite.refresh(Arc::make_mut(live));
+        }
+        let mut lib = self.library.clone();
+        lib.stars.insert(id, favorite);
         if lib.save().is_ok() {
             self.library = lib;
+            self.removed_favorite = None;
             self.rebuild(cx);
         } else {
-            self.flash("无法保存收藏", true)
+            self.flash("无法恢复收藏", true)
         }
         cx.notify();
     }
@@ -524,17 +638,7 @@ impl Desk {
                 if previous {
                     self.fresh.extend(delta.inserted);
                 }
-                let mut updated_stars = false;
-                for item in delta.changed {
-                    if let Some(star) = self.library.stars.get_mut(&item.id) {
-                        *star = item.clone();
-                        updated_stars = true;
-                    }
-                    self.items.push(Arc::new(item));
-                }
-                if updated_stars && !self.locked && self.library.save().is_err() {
-                    self.flash("资源已存入本机，更新收藏快照失败", true);
-                }
+                self.append_items(delta.changed);
                 if self
                     .notice
                     .as_ref()
@@ -989,9 +1093,6 @@ impl Desk {
                     v.set_placeholder(Page::All.search_hint(), w, cx)
                 });
                 let rename = old.as_ref().is_some_and(|o| o.url == f.url);
-                let same_archive = old
-                    .as_ref()
-                    .is_some_and(|o| o.archive_id() == f.archive_id());
                 background(
                     cx,
                     move || -> Result<_> {
@@ -1018,19 +1119,6 @@ impl Desk {
                                 if let Some(old) = old {
                                     app.items.retain(|i| i.source != old.label);
                                     app.schedule.forget(&old.label);
-                                    if same_archive && old.label != site {
-                                        for item in app
-                                            .library
-                                            .stars
-                                            .values_mut()
-                                            .filter(|i| i.source == old.label)
-                                        {
-                                            item.source.clone_from(&site);
-                                        }
-                                        if app.library.save().is_err() {
-                                            app.flash("无法更新收藏中的订阅名称", true)
-                                        }
-                                    }
                                 }
                                 app.restore_feed(&site, snapshot);
                                 app.page = Page::Site(site.clone());
@@ -1186,7 +1274,26 @@ fn payload(send: Form) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADULT, AdultAccess};
+    use super::{ADULT, AdultAccess, Favorite, Library, ResourceOrder};
+
+    #[test]
+    fn recently_saved_precedes_older_and_undated_favorites() {
+        let items = crate::feed::samples();
+        let mut library = Library::default();
+        for (idx, item) in items.iter().take(4).enumerate() {
+            let mut saved = Favorite::new(item, idx as i64);
+            if idx < 2 {
+                saved.saved_at_ms = None;
+            }
+            library.stars.insert(item.id.clone(), saved);
+        }
+        let mut list = library.favorites(true).collect::<Vec<_>>();
+        list.sort_by_key(|i| std::cmp::Reverse(ResourceOrder::Saved.key(i, &library)));
+        let ids = list.iter().map(|i| i.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["demo-3", "demo-2", "demo-0", "demo-1"]);
+        list.sort_by_key(|i| std::cmp::Reverse(ResourceOrder::Published.key(i, &library)));
+        assert_eq!(list[0].id, "demo-0");
+    }
 
     #[test]
     fn adult_items_need_both_an_unlocked_session_and_their_own_tab() {

@@ -1,4 +1,7 @@
-use crate::{feed::Item, secrets::Secret};
+use crate::{
+    feed::{ADULT, Item},
+    secrets::Secret,
+};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -124,11 +128,54 @@ impl Settings {
     }
 }
 
+// Flatten the snapshot so library.json from earlier releases still loads.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Favorite {
+    #[serde(flatten)]
+    pub item: Arc<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at_ms: Option<i64>,
+}
+
+impl Favorite {
+    pub fn new(item: &Item, saved_at_ms: i64) -> Self {
+        Self {
+            item: Arc::new(Self::snapshot(item)),
+            saved_at_ms: Some(saved_at_ms),
+        }
+    }
+
+    // A detached favorite should behave the same before and after a restart.
+    // Keep the local poster key, but only use live entries for remote requests.
+    fn snapshot(item: &Item) -> Item {
+        let mut copy = item.clone();
+        copy.url = None;
+        let meta = Arc::make_mut(&mut copy.meta);
+        meta.poster.clear();
+        meta.gallery.clear();
+        meta.detail.clear();
+        meta.station_image = false;
+        copy
+    }
+
+    pub fn refresh(&mut self, live: &mut Item) -> bool {
+        if self.item.kind == ADULT && live.kind != ADULT {
+            live.kind = ADULT.into();
+        }
+        let updated = Self::snapshot(live);
+        if *self.item == updated {
+            return false;
+        }
+        self.item = Arc::new(updated);
+        true
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Library {
     pub grid: bool,
-    pub stars: BTreeMap<String, Item>,
+    pub stars: BTreeMap<String, Favorite>,
     pub sent: BTreeMap<String, String>,
     pub paths: DownloadPaths,
 }
@@ -143,13 +190,22 @@ impl Library {
             return Ok(Self::default());
         }
         let mut library: Self = serde_json::from_slice(&fs::read(path)?)?;
-        for item in library.stars.values_mut() {
-            item.normalize_kind();
+        for favorite in library.stars.values_mut() {
+            Arc::make_mut(&mut favorite.item).normalize_kind();
         }
         Ok(library)
     }
     pub fn save(&self) -> Result<()> {
         write_private(&Self::path()?, &serde_json::to_vec(self)?)
+    }
+    pub fn favorites(&self, demo: bool) -> impl Iterator<Item = &Arc<Item>> {
+        self.stars
+            .values()
+            .map(|f| &f.item)
+            .filter(move |item| demo || !item.id.starts_with("demo-"))
+    }
+    pub fn saved_at(&self, id: &str) -> Option<i64> {
+        self.stars.get(id)?.saved_at_ms
     }
 }
 
@@ -198,6 +254,62 @@ impl DownloadPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_and_new_favorites_share_the_same_file() {
+        let demo = &crate::feed::samples()[0];
+        let old = serde_json::json!({"stars": {&demo.id: demo}, "grid":true});
+        let mut library: Library = serde_json::from_value(old).unwrap();
+        assert_eq!(library.saved_at(&demo.id), None);
+        let mut live = Item {
+            id: "live".into(),
+            kind: "电影".into(),
+            url: Some("https://example.org/download?secret=TEST".into()),
+            ..Default::default()
+        };
+        let meta = Arc::make_mut(&mut live.meta);
+        meta.poster_key = "offline-key".into();
+        meta.poster = "https://example.org/poster.jpg".into();
+        meta.gallery.push("https://example.org/gallery.jpg".into());
+        meta.detail = "https://example.org/detail".into();
+        let favorite = Favorite::new(&live, 1234);
+        assert!(favorite.item.url.is_none() && favorite.item.meta.gallery.is_empty());
+        assert!(live.url.is_some() && !live.meta.gallery.is_empty());
+        library.stars.insert(live.id.clone(), favorite);
+        let json = serde_json::to_string(&library).unwrap();
+        assert!(!json.contains("example.org"));
+        let mut restored: Library = serde_json::from_str(&json).unwrap();
+        assert!(restored.grid);
+        assert_eq!(restored.favorites(true).count(), 2);
+        assert_eq!(restored.favorites(false).count(), 1);
+        assert_eq!(restored.stars["live"].item.meta.poster_key, "offline-key");
+        assert_eq!(restored.saved_at("live"), Some(1234));
+        restored.stars.remove("live");
+        assert!(restored.favorites(false).next().is_none());
+        assert_eq!(restored.saved_at("live"), None);
+    }
+
+    #[test]
+    fn refresh_keeps_save_time_and_stricter_classification() {
+        let mut item = Item {
+            kind: "电影".into(),
+            ..Default::default()
+        };
+        let mut saved = Favorite::new(&item, 123);
+        assert!(!saved.refresh(&mut item));
+        item.kind = ADULT.into();
+        item.source = "改名后".into();
+        assert!(saved.refresh(&mut item));
+        assert_eq!(saved.item.source, "改名后");
+        assert_eq!(saved.item.kind, ADULT);
+        item.kind = "其他".into();
+        item.title = "更新".into();
+        assert!(saved.refresh(&mut item));
+        assert_eq!(item.kind, ADULT);
+        assert_eq!(saved.item.kind, ADULT);
+        assert_eq!(saved.item.title, "更新");
+        assert_eq!(saved.saved_at_ms, Some(123));
+    }
+
     #[test]
     fn download_paths_follow_resource_kind_and_explicit_category() {
         let qb = Endpoint {
